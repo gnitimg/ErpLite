@@ -66,6 +66,9 @@ def upgrade() -> None:
             "print_paper_preset": "A4_LANDSCAPE",
             "print_width_mm": 297,
             "print_height_mm": 210,
+            "print_header_mode": "none",
+            "print_company_name": "",
+            "print_logo": "",
         }
         values.update({
             name: value

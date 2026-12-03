@@ -30,7 +30,7 @@ def upgrade() -> None:
     if "print_logo" not in columns:
         op.add_column(
             "production_settings",
-            sa.Column("print_logo", sa.Text(), nullable=False, server_default=""),
+            sa.Column("print_logo", sa.Text(), nullable=False),
         )
 
 

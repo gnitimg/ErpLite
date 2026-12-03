@@ -13,6 +13,15 @@ depends_on = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    tables = set(sa.inspect(bind).get_table_names())
+    if "auth_attempts" not in tables:
+        _create_auth_attempts()
+    if "backup_archives" not in tables:
+        _create_backup_archives()
+
+
+def _create_auth_attempts() -> None:
     op.create_table(
         "auth_attempts",
         sa.Column("id", sa.Integer(), primary_key=True),
@@ -27,6 +36,7 @@ def upgrade() -> None:
     op.create_index("ix_auth_attempts_success", "auth_attempts", ["success"])
     op.create_index("ix_auth_attempts_created_at", "auth_attempts", ["created_at"])
     op.create_index("ix_auth_attempts_ip_action_time", "auth_attempts", ["ip_address", "action", "created_at"])
+def _create_backup_archives() -> None:
     op.create_table(
         "backup_archives",
         sa.Column("id", sa.Integer(), primary_key=True),
