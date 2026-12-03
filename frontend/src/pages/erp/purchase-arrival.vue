@@ -243,17 +243,19 @@ useLiveRefresh(() => load(true))
       </el-table>
     </div>
 
-    <el-dialog v-model="dialog" title="登记采购预计到货" width="480px">
+    <el-dialog v-model="dialog" title="登记采购预计到货" width="520px">
       <el-form label-position="top">
-        <el-form-item label="原料" required>
-          <el-select v-model="form.part_id" filterable placeholder="选择原料" style="width:100%">
-            <el-option v-for="p in parts" :key="p.id" :label="`${p.sku} ${p.name}`" :value="p.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="供应商"><el-input v-model="form.supplier_text" /></el-form-item>
-        <el-form-item label="数量" required><el-input-number v-model="form.quantity" :min="0" style="width:100%" /></el-form-item>
-        <el-form-item label="预计到货日期" required><el-date-picker v-model="form.expected_arrival_date" type="date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
-        <el-form-item label="备注"><el-input v-model="form.notes" type="textarea" /></el-form-item>
+        <div class="form-grid">
+          <el-form-item label="原料" required class="span-2">
+            <el-select v-model="form.part_id" filterable placeholder="选择原料" style="width:100%">
+              <el-option v-for="p in parts" :key="p.id" :label="`${p.sku} ${p.name}`" :value="p.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="数量" required><el-input-number v-model="form.quantity" :min="0" :controls="false" style="width:100%" /></el-form-item>
+          <el-form-item label="预计到货日期" required><el-date-picker v-model="form.expected_arrival_date" type="date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
+          <el-form-item label="供应商" class="span-2"><el-input v-model="form.supplier_text" placeholder="可选" /></el-form-item>
+          <el-form-item label="备注" class="span-2"><el-input v-model="form.notes" type="textarea" :rows="2" /></el-form-item>
+        </div>
       </el-form>
       <template #footer>
         <el-button @click="dialog = false">取消</el-button>

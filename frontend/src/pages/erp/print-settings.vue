@@ -124,46 +124,36 @@ useLiveRefresh(() => load(true))
 
 <template>
   <div class="erp-page print-settings-page">
-    <div class="page-toolbar">
-      <div>
-        <el-alert
-          v-if="!isAdmin"
-          title="仅管理员可修改系统设置（当前为只读模式）"
-          type="info"
-          :closable="false"
-          show-icon
-        />
-      </div>
-      <div class="toolbar-right">
-        <el-button :loading="loading" @click="() => load()"><el-icon><Refresh /></el-icon>刷新</el-button>
-        <el-button type="primary" :disabled="!isAdmin" :loading="saving" @click="save">保存设置</el-button>
-      </div>
-    </div>
-
     <div class="settings-layout" v-loading="loading">
       <section class="content-card settings-card">
         <div class="card-head">
           <h3>
             打印设置
-            <InfoTip content="设置全局应用于出入库单；打印机驱动的纸张尺寸应保持一致，页面会按宽度等比缩放。" />
+            <InfoTip content="设置全局应用于出入库单；按 A4 横向等比缩放打印，浏览器页边距需设为 0。" />
           </h3>
+          <div class="card-head-actions">
+            <el-tag v-if="!isAdmin" type="info" effect="plain">只读</el-tag>
+            <el-button :loading="loading" @click="() => load()"><el-icon><Refresh /></el-icon>刷新</el-button>
+            <el-button type="primary" :disabled="!isAdmin" :loading="saving" @click="save">保存设置</el-button>
+          </div>
         </div>
         <el-form label-position="top" :disabled="!isAdmin" class="settings-form">
-          <el-form-item label="常用单据尺寸">
-            <el-select :model-value="form.paper_preset" style="width: 100%" @change="choosePreset">
-              <el-option v-for="item in presets" :key="item.value" :label="item.label" :value="item.value" />
-            </el-select>
-          </el-form-item>
+          <div class="form-grid">
+            <el-form-item label="常用单据尺寸" class="span-2">
+              <el-select :model-value="form.paper_preset" style="width: 100%" @change="choosePreset">
+                <el-option v-for="item in presets" :key="item.value" :label="item.label" :value="item.value" />
+              </el-select>
+            </el-form-item>
+          </div>
           <div class="dimension-fields">
             <el-form-item label="宽度（mm）" required>
               <el-input-number v-model="form.width_mm" :min="50" :max="500" :precision="1" :controls="false" @change="useCustomSize" />
             </el-form-item>
-            <el-button class="swap-button" plain @click="swapDimensions"><el-icon><Switch /></el-icon>宽高互换</el-button>
+            <el-button class="swap-button" plain @click="swapDimensions"><el-icon><Switch /></el-icon>互换</el-button>
             <el-form-item label="高度（mm）" required>
               <el-input-number v-model="form.height_mm" :min="50" :max="500" :precision="1" :controls="false" @change="useCustomSize" />
             </el-form-item>
           </div>
-          <p class="field-help">网页会以 A4 横向单据为基础等比缩放，表格、字号和间距比例保持不变；浏览器打印页边距固定为 0，由单据内部保留安全留白。</p>
           <el-divider />
           <el-form-item label="单据页眉（左上角）">
             <el-radio-group :model-value="form.header_mode" @change="chooseHeaderMode">
@@ -172,24 +162,25 @@ useLiveRefresh(() => load(true))
               </el-radio-button>
             </el-radio-group>
           </el-form-item>
-          <el-form-item v-if="form.header_mode === 'name' || form.header_mode === 'both'" label="厂名">
-            <el-input v-model="form.company_name" maxlength="100" show-word-limit placeholder="显示在单据左上角" />
-          </el-form-item>
-          <el-form-item v-if="form.header_mode === 'logo' || form.header_mode === 'both'" label="Logo 图片">
-            <div class="logo-field">
-              <img v-if="form.logo" :src="form.logo" class="logo-preview" alt="Logo 预览">
-              <el-upload
-                :auto-upload="false"
-                :show-file-list="false"
-                accept="image/*"
-                :on-change="(file: any) => onLogoFile(file.raw)"
-              >
-                <el-button>{{ form.logo ? '更换 Logo' : '上传 Logo' }}</el-button>
-              </el-upload>
-              <el-button v-if="form.logo" text type="danger" @click="form.logo = ''">移除</el-button>
-            </div>
-            <p class="field-help">支持 PNG/JPG/SVG，原始图片不超过 200KB；打印时按比例缩放显示。</p>
-          </el-form-item>
+          <div class="form-grid">
+            <el-form-item v-if="form.header_mode === 'name' || form.header_mode === 'both'" label="厂名" :class="form.header_mode === 'name' ? 'span-2' : ''">
+              <el-input v-model="form.company_name" maxlength="100" show-word-limit placeholder="显示在单据左上角" />
+            </el-form-item>
+            <el-form-item v-if="form.header_mode === 'logo' || form.header_mode === 'both'" label="Logo（PNG/JPG ≤200KB）" :class="form.header_mode === 'logo' ? 'span-2' : ''">
+              <div class="logo-field">
+                <img v-if="form.logo" :src="form.logo" class="logo-preview" alt="Logo 预览">
+                <el-upload
+                  :auto-upload="false"
+                  :show-file-list="false"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  :on-change="(file: any) => onLogoFile(file.raw)"
+                >
+                  <el-button>{{ form.logo ? '更换 Logo' : '上传 Logo' }}</el-button>
+                </el-upload>
+                <el-button v-if="form.logo" text type="danger" @click="form.logo = ''">移除</el-button>
+              </div>
+            </el-form-item>
+          </div>
           <p v-if="form.updated_at" class="updated-at">最近更新：{{ formatTime(form.updated_at) }}</p>
         </el-form>
       </section>
@@ -221,16 +212,14 @@ useLiveRefresh(() => load(true))
 </template>
 
 <style scoped>
-.page-toolbar .el-alert { min-width: min(680px, 62vw); }
-.settings-layout { display: grid; grid-template-columns: minmax(420px, .9fr) minmax(420px, 1.1fr); gap: 18px; align-items: start; }
-.settings-form { padding: 24px; }
-.dimension-fields { display: grid; grid-template-columns: 1fr auto 1fr; gap: 14px; align-items: end; }
+.settings-layout { display: grid; grid-template-columns: minmax(380px, .9fr) minmax(400px, 1.1fr); gap: 16px; align-items: start; }
+.settings-form { padding-top: 4px; }
+.dimension-fields { display: grid; grid-template-columns: 1fr auto 1fr; gap: 10px; align-items: end; }
 .dimension-fields :deep(.el-input-number) { width: 100%; }
-.swap-button { margin-bottom: 18px; }
-.field-help, .updated-at { color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.7; }
-.logo-field { display: flex; align-items: center; gap: 12px; }
-.logo-preview { max-height: 48px; max-width: 160px; object-fit: contain; border: 1px solid var(--el-border-color-lighter); border-radius: 4px; padding: 2px; background: #fff; }
-.updated-at { margin-top: 18px; }
+.swap-button { margin-bottom: 14px; }
+.updated-at { margin: 8px 0 0; color: var(--el-text-color-secondary); font-size: 12px; }
+.logo-field { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.logo-preview { max-height: 40px; max-width: 140px; object-fit: contain; border: 1px solid var(--el-border-color-lighter); border-radius: 4px; padding: 2px; background: #fff; }
 .preview-card { position: sticky; top: 20px; }
 .preview-stage { min-height: 430px; padding: 28px; display: flex; align-items: center; justify-content: center; background: var(--el-fill-color-lighter); }
 .paper-preview { max-width: 100%; max-height: 360px; padding: 7%; display: flex; flex-direction: column; border: 1px solid var(--el-border-color); background: #fff; box-shadow: 0 14px 34px rgb(0 0 0 / 12%); color: #243247; }

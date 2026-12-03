@@ -365,36 +365,43 @@ useLiveRefresh(() => load(true))
       </el-table>
     </section>
 
-    <el-drawer v-model="sendDrawer" title="外协加工送出" size="min(520px, 96vw)" @closed="editingDraftId = null">
+    <el-drawer v-model="sendDrawer" title="外协加工送出" size="min(560px, 96vw)" @closed="editingDraftId = null">
       <el-form label-position="top">
-        <el-form-item label="半成品" required>
-          <el-select v-model="sendForm.product_id" filterable placeholder="选择待加工产品" style="width:100%" @change="onSendProductChange">
-            <el-option
-              v-for="product in products"
-              :key="product.id"
-              :label="`${product.sku} · ${product.name}（待送 ${productQty(product.semi_finished_qty)}）`"
-              :value="product.id"
-              :disabled="!product.semi_finished_qty"
+        <div class="form-grid">
+          <el-form-item label="半成品" required class="span-2">
+            <el-select v-model="sendForm.product_id" filterable placeholder="选择待加工产品" style="width:100%" @change="onSendProductChange">
+              <el-option
+                v-for="product in products"
+                :key="product.id"
+                :label="`${product.sku} · ${product.name}（待送 ${productQty(product.semi_finished_qty)}）`"
+                :value="product.id"
+                :disabled="!product.semi_finished_qty"
+              />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="加工工序"><el-input :model-value="activeProduct?.external_process_name || '-'" disabled /></el-form-item>
+          <el-form-item label="外协单位"><el-input v-model="sendForm.supplier" placeholder="加工商名称（可选）" /></el-form-item>
+          <el-form-item label="送出数量" required>
+            <QuantityInput v-model="sendForm.quantity" integer :min="1" :max="Number(activeProduct?.semi_finished_qty || 1)" :unit="activeProduct?.unit" />
+          </el-form-item>
+          <el-form-item label="送出日期" required><el-date-picker v-model="sendForm.occurred_date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
+          <el-form-item label="外协加工费（元）">
+            <el-input-number v-model="sendForm.processing_cost" :min="0" :precision="2" :controls="false" style="width:100%" />
+          </el-form-item>
+          <el-form-item label="加工周期（天）">
+            <el-input-number
+              v-model="sendForm.lead_days"
+              :min="0"
+              :controls="false"
+              style="width:100%"
+              :placeholder="`默认 ${activeProduct?.default_external_lead_days || 0} 天`"
             />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="加工工序"><el-input :model-value="activeProduct?.external_process_name || ''" disabled /></el-form-item>
-        <el-form-item label="送出数量" required>
-          <QuantityInput v-model="sendForm.quantity" integer :min="1" :max="Number(activeProduct?.semi_finished_qty || 1)" :unit="activeProduct?.unit" />
-        </el-form-item>
-        <el-form-item label="外协单位"><el-input v-model="sendForm.supplier" placeholder="加工商名称（可选）" /></el-form-item>
-        <el-form-item label="送出日期" required><el-date-picker v-model="sendForm.occurred_date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
-        <el-form-item label="外协加工费（元）">
-          <el-input-number v-model="sendForm.processing_cost" :min="0" :precision="2" :controls="false" style="width:100%" />
-        </el-form-item>
-        <el-form-item label="本次加工周期（天）">
-          <el-input-number v-model="sendForm.lead_days" :min="0" :controls="false" style="width:140px" placeholder="0" />
-          <span class="form-hint">默认取产品配置（{{ activeProduct?.default_external_lead_days || 0 }} 天）</span>
-        </el-form-item>
-        <el-form-item label="预计回厂日期（可选，优先于周期）">
-          <el-date-picker v-model="sendForm.expected_return_at" type="date" value-format="YYYY-MM-DD" style="width:100%" placeholder="留空则按周期推算" />
-        </el-form-item>
-        <el-form-item label="备注"><el-input v-model="sendForm.notes" type="textarea" :rows="3" /></el-form-item>
+          </el-form-item>
+          <el-form-item label="预计回厂日期">
+            <el-date-picker v-model="sendForm.expected_return_at" type="date" value-format="YYYY-MM-DD" style="width:100%" placeholder="留空按周期推算" />
+          </el-form-item>
+          <el-form-item label="备注" class="span-2"><el-input v-model="sendForm.notes" type="textarea" :rows="2" /></el-form-item>
+        </div>
       </el-form>
       <div class="drawer-footer">
         <el-button @click="sendDrawer = false">取消</el-button>
@@ -403,21 +410,23 @@ useLiveRefresh(() => load(true))
       </div>
     </el-drawer>
 
-    <el-drawer v-model="returnDrawer" title="外协加工回厂" size="min(520px, 96vw)" @closed="editingDraftId = null">
-      <el-descriptions v-if="activeBatch" :column="1" border>
-        <el-descriptions-item label="产品">{{ activeBatch.product_sku }} · {{ activeBatch.product_name }}</el-descriptions-item>
+    <el-drawer v-model="returnDrawer" title="外协加工回厂" size="min(540px, 96vw)" @closed="editingDraftId = null">
+      <el-descriptions v-if="activeBatch" :column="2" border>
+        <el-descriptions-item label="产品" :span="2">{{ activeBatch.product_sku }} · {{ activeBatch.product_name }}</el-descriptions-item>
         <el-descriptions-item label="工序">{{ activeBatch.process_name }}</el-descriptions-item>
         <el-descriptions-item label="尚未回厂">{{ productQty(activeBatch.remaining_quantity) }} {{ activeBatch.unit }}</el-descriptions-item>
       </el-descriptions>
-      <el-form label-position="top" style="margin-top:20px">
-        <el-form-item label="本次合格回厂数量">
-          <QuantityInput v-model="returnForm.quantity" integer :min="0" :max="Number(activeBatch?.remaining_quantity || 1)" :unit="activeBatch?.unit" />
-        </el-form-item>
-        <el-form-item label="外协报废/损耗数量">
-          <el-input-number v-model="returnForm.scrap_quantity" :min="0" :max="Number(activeBatch?.remaining_quantity || 0)" :precision="0" :controls="false" style="width:100%" />
-        </el-form-item>
-        <el-form-item label="回厂日期" required><el-date-picker v-model="returnForm.occurred_date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
-        <el-form-item label="备注"><el-input v-model="returnForm.notes" type="textarea" :rows="3" /></el-form-item>
+      <el-form label-position="top" style="margin-top:16px">
+        <div class="form-grid">
+          <el-form-item label="合格回厂数量">
+            <QuantityInput v-model="returnForm.quantity" integer :min="0" :max="Number(activeBatch?.remaining_quantity || 1)" :unit="activeBatch?.unit" />
+          </el-form-item>
+          <el-form-item label="报废/损耗数量">
+            <el-input-number v-model="returnForm.scrap_quantity" :min="0" :max="Number(activeBatch?.remaining_quantity || 0)" :precision="0" :controls="false" style="width:100%" />
+          </el-form-item>
+          <el-form-item label="回厂日期" required><el-date-picker v-model="returnForm.occurred_date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
+          <el-form-item label="备注" class="span-2"><el-input v-model="returnForm.notes" type="textarea" :rows="2" /></el-form-item>
+        </div>
       </el-form>
       <div class="drawer-footer">
         <el-button @click="returnDrawer = false">取消</el-button>

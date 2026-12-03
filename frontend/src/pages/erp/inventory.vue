@@ -363,26 +363,30 @@ useLiveRefresh(() => load(true))
           </b>
         </el-descriptions-item>
       </el-descriptions>
-      <el-form label-position="top" style="margin-top: 20px">
-        <el-form-item label="本次入库数量" required>
-          <el-input-number
-            v-model="inboundForm.quantity"
-            :min="0.001"
-            :precision="3"
-            style="width: 100%"
-          />
-        </el-form-item>
-        <el-form-item label="入库单位成本">
-          <el-input-number
-            v-model="inboundForm.unit_cost"
-            :min="0"
-            :precision="2"
-            style="width: 100%"
-          />
-        </el-form-item>
-        <el-form-item label="备注">
-          <el-input v-model="inboundForm.notes" type="textarea" :rows="3" />
-        </el-form-item>
+      <el-form label-position="top" style="margin-top: 16px">
+        <div class="form-grid">
+          <el-form-item label="本次入库数量" required>
+            <el-input-number
+              v-model="inboundForm.quantity"
+              :min="0.001"
+              :precision="3"
+              :controls="false"
+              style="width: 100%"
+            />
+          </el-form-item>
+          <el-form-item label="入库单位成本">
+            <el-input-number
+              v-model="inboundForm.unit_cost"
+              :min="0"
+              :precision="2"
+              :controls="false"
+              style="width: 100%"
+            />
+          </el-form-item>
+          <el-form-item label="备注" class="span-2">
+            <el-input v-model="inboundForm.notes" type="textarea" :rows="2" />
+          </el-form-item>
+        </div>
       </el-form>
       <div class="drawer-footer">
         <el-button @click="inboundDrawer = false">

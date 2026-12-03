@@ -88,11 +88,13 @@ useLiveRefresh(() => load(true))
       </el-table>
     </div>
 
-    <el-dialog v-model="dialog" title="新增日历例外" width="460px">
+    <el-dialog v-model="dialog" title="新增日历例外" width="480px">
       <el-form label-position="top">
-        <el-form-item label="日期"><el-date-picker v-model="form.exception_date" type="date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
-        <el-form-item label="是否生产"><el-switch v-model="form.is_working_day" active-text="生产" inactive-text="休息" /></el-form-item>
-        <el-form-item label="备注"><el-input v-model="form.note" /></el-form-item>
+        <div class="form-grid">
+          <el-form-item label="日期"><el-date-picker v-model="form.exception_date" type="date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
+          <el-form-item label="是否生产"><el-switch v-model="form.is_working_day" active-text="生产" inactive-text="休息" /></el-form-item>
+          <el-form-item label="备注" class="span-2"><el-input v-model="form.note" placeholder="如：春节放假 / 周末调班" /></el-form-item>
+        </div>
       </el-form>
       <template #footer>
         <el-button @click="dialog = false">取消</el-button>

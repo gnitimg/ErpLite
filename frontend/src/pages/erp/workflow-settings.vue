@@ -231,18 +231,21 @@ onMounted(async () => {
           单号生成规则
           <InfoTip content="已有单据编号保持不变；待用号码可从 0 开始或重新指定，实际开单时会自动跳过已经使用的编号。" />
         </h3>
-        <el-button
-          type="primary"
-          :disabled="!isAdmin"
-          :loading="savingNumbers"
-          @click="saveNumberRules"
-        >
-          保存单号规则
-        </el-button>
+        <div class="card-head-actions">
+          <el-tag v-if="!isAdmin" type="info" effect="plain">只读（仅管理员可修改）</el-tag>
+          <el-button
+            type="primary"
+            :disabled="!isAdmin"
+            :loading="savingNumbers"
+            @click="saveNumberRules"
+          >
+            保存单号规则
+          </el-button>
+        </div>
       </div>
       <el-table :data="numberRules" row-key="document_type">
-        <el-table-column prop="label" label="业务单据" min-width="150" />
-        <el-table-column label="前缀" min-width="170">
+        <el-table-column prop="label" label="业务单据" min-width="130" />
+        <el-table-column label="前缀" width="130">
           <template #default="{ row }">
             <el-input
               v-model="row.prefix"
@@ -253,7 +256,7 @@ onMounted(async () => {
             />
           </template>
         </el-table-column>
-        <el-table-column label="待用号码" min-width="180">
+        <el-table-column label="待用号码" width="140">
           <template #default="{ row }">
             <el-input-number
               v-model="row.next_number"
@@ -265,22 +268,19 @@ onMounted(async () => {
             />
           </template>
         </el-table-column>
-        <el-table-column label="数字位数" width="150">
+        <el-table-column label="数字位数" width="120">
           <template #default="{ row }">
             <el-select v-model="row.digits" :disabled="!isAdmin">
               <el-option v-for="digits in 8" :key="digits + 2" :label="`${digits + 2} 位`" :value="digits + 2" />
             </el-select>
           </template>
         </el-table-column>
-        <el-table-column label="下一张预览" min-width="190">
+        <el-table-column label="下一张预览" min-width="170">
           <template #default="{ row }">
             <span class="number-preview">{{ numberPreview(row) }}</span>
           </template>
         </el-table-column>
       </el-table>
-      <p v-if="!isAdmin" class="permission-note">
-        当前账号可查看规则；只有管理员可以修改。
-      </p>
     </section>
 
     <section v-else-if="activeTab === 'roles'" class="content-card">
@@ -379,6 +379,7 @@ onMounted(async () => {
 
 <style scoped>
 .settings-tabs {
+  margin-bottom: 14px;
   padding: 0 20px;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 10px;
@@ -395,11 +396,7 @@ onMounted(async () => {
   font-weight: 700;
   letter-spacing: 0.04em;
 }
-.permission-note {
-  margin: 16px 24px 22px;
-  color: var(--el-text-color-secondary);
-  font-size: 13px;
-}
+
 .navigation-actions {
   display: flex;
   gap: 10px;
@@ -411,7 +408,7 @@ onMounted(async () => {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
-  padding: 20px 24px 24px;
+  padding: 4px 0;
 }
 .navigation-group {
   overflow: hidden;

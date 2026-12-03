@@ -232,13 +232,15 @@ useLiveRefresh(() => load(true))
         </el-table-column>
       </el-table>
     </section>
-    <el-drawer v-model="completionDrawer" title="登记生产完工" size="min(520px, 96vw)" @closed="editingDraftId = null">
-      <el-descriptions v-if="activeRun" :column="1" border>
+    <el-drawer v-model="completionDrawer" title="登记生产完工" size="min(560px, 96vw)" @closed="editingDraftId = null">
+      <el-descriptions v-if="activeRun" :column="3" border>
         <el-descriptions-item label="批次">
           {{ activeRun.run_no }}
-        </el-descriptions-item><el-descriptions-item label="产品">
+        </el-descriptions-item>
+        <el-descriptions-item label="产品">
           {{ activeRun.product_sku }} · {{ activeRun.product_name }}
-        </el-descriptions-item><el-descriptions-item label="计划数量">
+        </el-descriptions-item>
+        <el-descriptions-item label="计划数">
           {{ productQty(activeRun.planned_quantity) }}
         </el-descriptions-item>
       </el-descriptions>
@@ -248,7 +250,7 @@ useLiveRefresh(() => load(true))
         type="warning"
         :closable="false"
         show-icon
-        style="margin-top: 16px"
+        style="margin-top: 14px"
       />
       <el-alert
         v-if="activeRun && !activeRun.materials_ready"
@@ -256,18 +258,23 @@ useLiveRefresh(() => load(true))
         type="warning"
         :closable="false"
         show-icon
-        style="margin-top: 16px"
+        style="margin-top: 14px"
       />
-      <el-form label-position="top" style="margin-top: 20px">
-        <el-form-item label="合格入库数量" required>
-          <el-input-number v-model="form.qualified_quantity" :min="1" :precision="0" style="width:100%" />
-        </el-form-item><el-form-item label="报废数量">
-          <el-input-number v-model="form.scrap_quantity" :min="0" :precision="0" style="width:100%" />
-        </el-form-item><el-form-item label="完成日期" required>
-          <el-date-picker v-model="form.completion_date" type="date" value-format="YYYY-MM-DD" style="width:100%" />
-        </el-form-item><el-form-item label="备注">
-          <el-input v-model="form.notes" type="textarea" :rows="3" />
-        </el-form-item>
+      <el-form label-position="top" style="margin-top: 16px">
+        <div class="form-grid form-grid-three">
+          <el-form-item label="合格入库数量" required>
+            <el-input-number v-model="form.qualified_quantity" :min="1" :precision="0" :controls="false" style="width:100%" />
+          </el-form-item>
+          <el-form-item label="报废数量">
+            <el-input-number v-model="form.scrap_quantity" :min="0" :precision="0" :controls="false" style="width:100%" />
+          </el-form-item>
+          <el-form-item label="完成日期" required>
+            <el-date-picker v-model="form.completion_date" type="date" value-format="YYYY-MM-DD" style="width:100%" />
+          </el-form-item>
+          <el-form-item label="备注" class="span-3">
+            <el-input v-model="form.notes" type="textarea" :rows="2" />
+          </el-form-item>
+        </div>
       </el-form>
       <div class="drawer-footer">
         <el-button @click="completionDrawer = false">

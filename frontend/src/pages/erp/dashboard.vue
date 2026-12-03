@@ -31,12 +31,12 @@ const outstandingReceivable = computed(() => (data.value.receivables || [])
 const pendingProduction = computed(() => (data.value.todos.production || [])
   .reduce((total: number, row: any) => total + Number(row.total_production_required || 0), 0))
 const metrics = computed(() => [
-  { label: "进行中订单", note: "尚未全部交付", icon: "Tickets", value: activeOrders.value.length },
-  { label: "七天内到期", note: "需要优先跟进", icon: "Timer", value: dueSoonOrders.value.length },
-  { label: "延期 / ETA 风险", note: "逾期或预计不可靠", icon: "Warning", value: riskOrders.value.length },
-  { label: "待生产", note: "成品库存不足部分", icon: "Tools", value: pendingProduction.value },
-  { label: "待采购原料", note: "存在采购缺口的物料", icon: "ShoppingCart", value: (data.value.todos.purchase || []).length },
-  { label: "应收未收", note: "客户未结清金额", icon: "Money", value: outstandingReceivable.value, money: true }
+  { label: "进行中订单", icon: "Tickets", value: activeOrders.value.length },
+  { label: "七天内到期", icon: "Timer", value: dueSoonOrders.value.length },
+  { label: "延期 / ETA 风险", icon: "Warning", value: riskOrders.value.length },
+  { label: "待生产", icon: "Tools", value: pendingProduction.value },
+  { label: "待采购原料", icon: "ShoppingCart", value: (data.value.todos.purchase || []).length },
+  { label: "应收未收", icon: "Money", value: outstandingReceivable.value, money: true }
 ])
 
 const todoTypeMeta: Record<string, { label: string, type: string }> = {
@@ -123,9 +123,6 @@ useLiveRefresh(() => load(true))
           </div>
           <div class="metric-value">
             {{ metric.money ? money(metric.value) : productQty(metric.value) }}
-          </div>
-          <div class="metric-note">
-            {{ metric.note }}
           </div>
         </div>
         <div class="metric-icon">

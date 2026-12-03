@@ -150,45 +150,27 @@ useLiveRefresh(() => load(true))
 
 <template>
   <div class="erp-page">
-    <div class="metric-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">
+    <div class="metric-grid">
       <div class="metric-card">
         <div>
-          <div class="metric-label">
-            可用备份
-          </div><div class="metric-value">
-            {{ rows.length }}
-          </div><div class="metric-note">
-            自动与手动保存的数据快照
-          </div>
-        </div><div class="metric-icon">
-          <el-icon><FolderOpened /></el-icon>
+          <div class="metric-label">可用备份</div>
+          <div class="metric-value">{{ rows.length }}</div>
         </div>
+        <div class="metric-icon"><el-icon><FolderOpened /></el-icon></div>
       </div>
       <div class="metric-card">
         <div>
-          <div class="metric-label">
-            备份占用
-          </div><div class="metric-value">
-            {{ formatBytes(totalSize) }}
-          </div><div class="metric-note">
-            ZIP 压缩后的合计大小
-          </div>
-        </div><div class="metric-icon">
-          <el-icon><Coin /></el-icon>
+          <div class="metric-label">备份占用</div>
+          <div class="metric-value">{{ formatBytes(totalSize) }}</div>
         </div>
+        <div class="metric-icon"><el-icon><Coin /></el-icon></div>
       </div>
       <div class="metric-card">
         <div>
-          <div class="metric-label">
-            最近备份
-          </div><div class="metric-value" style="font-size:18px">
-            {{ latestBackup ? formatTime(latestBackup.created_at) : '暂无' }}
-          </div><div class="metric-note">
-            建议在批量操作前创建快照
-          </div>
-        </div><div class="metric-icon">
-          <el-icon><Clock /></el-icon>
+          <div class="metric-label">最近备份</div>
+          <div class="metric-value" style="font-size:18px">{{ latestBackup ? formatTime(latestBackup.created_at) : '暂无' }}</div>
         </div>
+        <div class="metric-icon"><el-icon><Clock /></el-icon></div>
       </div>
     </div>
 

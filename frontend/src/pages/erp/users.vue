@@ -148,21 +148,25 @@ useLiveRefresh(() => load(true))
       </el-table>
     </div>
 
-    <el-dialog v-model="dialog" :title="editing ? '编辑用户' : '新建用户'" width="460px">
+    <el-dialog v-model="dialog" :title="editing ? '编辑用户' : '新建用户'" width="520px">
       <el-form label-position="top">
-        <el-form-item label="用户名"><el-input v-model="form.username" :disabled="!!editing" /></el-form-item>
-        <el-form-item :label="editing ? '新密码（留空则不变）' : '密码'"><el-input v-model="form.password" type="password" show-password /></el-form-item>
-        <el-form-item label="显示名"><el-input v-model="form.display_name" /></el-form-item>
-        <el-form-item label="角色">
-          <el-select v-model="form.role" style="width:100%">
-            <el-option label="管理员" value="ADMIN" />
-            <el-option label="操作员" value="OPERATOR" />
-            <el-option label="只读" value="VIEWER" />
-          </el-select>
-        </el-form-item>
-        <el-form-item v-if="editing" label="账号状态">
-          <el-switch v-model="form.active" active-text="启用" inactive-text="停用" />
-        </el-form-item>
+        <div class="form-grid">
+          <el-form-item label="用户名" required><el-input v-model="form.username" :disabled="!!editing" /></el-form-item>
+          <el-form-item label="显示名"><el-input v-model="form.display_name" /></el-form-item>
+          <el-form-item label="角色">
+            <el-select v-model="form.role" style="width:100%">
+              <el-option label="管理员" value="ADMIN" />
+              <el-option label="操作员" value="OPERATOR" />
+              <el-option label="只读" value="VIEWER" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="editing" label="账号状态">
+            <el-switch v-model="form.active" active-text="启用" inactive-text="停用" />
+          </el-form-item>
+          <el-form-item :label="editing ? '新密码（留空不变）' : '密码'" class="span-2">
+            <el-input v-model="form.password" type="password" show-password />
+          </el-form-item>
+        </div>
       </el-form>
       <template #footer>
         <el-button @click="dialog = false">取消</el-button>

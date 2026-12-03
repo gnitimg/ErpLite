@@ -46,19 +46,3 @@ watch([() => route.query.tab, allowedTabs], ([value]) => {
     <component :is="activeComponent" />
   </div>
 </template>
-
-<style scoped>
-.lite-page-tabs {
-  display: flex;
-  margin: 20px 24px 0;
-  padding: 0 22px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 10px;
-  background: var(--el-bg-color);
-}
-.lite-page-tabs :deep(.el-tabs__header) { margin: 0; }
-.lite-page-tabs :deep(.el-tabs__nav-wrap::after) { height: 1px; }
-@media (max-width: 720px) {
-  .lite-page-tabs { margin: 12px 12px 0; }
-}
-</style>

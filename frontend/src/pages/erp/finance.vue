@@ -398,12 +398,11 @@ useLiveRefresh(() => load(true))
       @edit-draft="onEditDraft"
       @submitted="load()"
     />
-    <div class="metric-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">
+    <div class="metric-grid">
       <div class="metric-card">
         <div>
           <div class="metric-label">客户未收</div>
           <div class="metric-value">{{ totalReceivable.toFixed(2) }}</div>
-          <div class="metric-note">仍需向客户收取</div>
         </div>
         <div class="metric-icon"><el-icon><Coin /></el-icon></div>
       </div>
@@ -411,7 +410,6 @@ useLiveRefresh(() => load(true))
         <div>
           <div class="metric-label">客户已收</div>
           <div class="metric-value">{{ totalSettled.toFixed(2) }}</div>
-          <div class="metric-note">已用于订单应收</div>
         </div>
         <div class="metric-icon"><el-icon><Wallet /></el-icon></div>
       </div>
@@ -419,7 +417,6 @@ useLiveRefresh(() => load(true))
         <div>
           <div class="metric-label">退款 / 贷项</div>
           <div class="metric-value">{{ totalCreditDue.toFixed(2) }}</div>
-          <div class="metric-note">仍需退款或冲减</div>
         </div>
         <div class="metric-icon"><el-icon><RefreshLeft /></el-icon></div>
       </div>
@@ -497,19 +494,21 @@ useLiveRefresh(() => load(true))
       </el-table>
     </div>
 
-    <el-dialog v-model="paymentDialog" :title="editingPaymentDraftId ? '编辑收款草稿' : '新建收款'" width="480px" :close-on-click-modal="!savingPayment">
+    <el-dialog v-model="paymentDialog" :title="editingPaymentDraftId ? '编辑收款草稿' : '新建收款'" width="520px" :close-on-click-modal="!savingPayment">
       <el-form label-position="top">
-        <el-form-item label="客户名称" required><el-input v-model="paymentForm.customer_name" /></el-form-item>
-        <el-form-item label="收款金额" required><el-input-number v-model="paymentForm.amount" :min="0" :precision="2" style="width:100%" /></el-form-item>
-        <el-form-item label="收款日期" required><el-date-picker v-model="paymentForm.payment_date" type="date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
-        <el-form-item label="收款方式">
-          <el-select v-model="paymentForm.method" style="width:100%">
-            <el-option label="银行转账" value="TRANSFER" />
-            <el-option label="现金" value="CASH" />
-            <el-option label="其他" value="OTHER" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="备注"><el-input v-model="paymentForm.notes" type="textarea" /></el-form-item>
+        <div class="form-grid">
+          <el-form-item label="客户名称" required class="span-2"><el-input v-model="paymentForm.customer_name" /></el-form-item>
+          <el-form-item label="收款金额" required><el-input-number v-model="paymentForm.amount" :min="0" :precision="2" :controls="false" style="width:100%" /></el-form-item>
+          <el-form-item label="收款日期" required><el-date-picker v-model="paymentForm.payment_date" type="date" value-format="YYYY-MM-DD" style="width:100%" /></el-form-item>
+          <el-form-item label="收款方式">
+            <el-select v-model="paymentForm.method" style="width:100%">
+              <el-option label="银行转账" value="TRANSFER" />
+              <el-option label="现金" value="CASH" />
+              <el-option label="其他" value="OTHER" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="备注" class="span-2"><el-input v-model="paymentForm.notes" type="textarea" :rows="2" /></el-form-item>
+        </div>
       </el-form>
       <template #footer>
         <el-button :disabled="savingPayment" @click="paymentDialog = false">取消</el-button>
@@ -518,14 +517,14 @@ useLiveRefresh(() => load(true))
       </template>
     </el-dialog>
 
-    <el-dialog v-model="allocateDialog" :title="editingAllocateDraftId ? '编辑冲抵草稿' : '用收款冲抵应收'" width="480px" :close-on-click-modal="!savingAllocate">
+    <el-dialog v-model="allocateDialog" :title="editingAllocateDraftId ? '编辑冲抵草稿' : '用收款冲抵应收'" width="500px" :close-on-click-modal="!savingAllocate">
       <el-form label-position="top">
         <el-form-item label="选择客户订单应收" required>
           <el-select v-model="allocateForm.receivable_id" style="width:100%" placeholder="选择待收款订单" @change="onAllocateReceivableChange">
             <el-option v-for="r in availableReceivables" :key="r.id" :label="`${r.order_no} - ${r.customer_name}（未收 ${(r.remaining_amount ?? (r.amount - r.settled_amount)).toFixed(2)}）`" :value="r.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="本次冲抵金额" required><el-input-number v-model="allocateForm.amount" :min="0" :precision="2" style="width:100%" /></el-form-item>
+        <el-form-item label="本次冲抵金额" required><el-input-number v-model="allocateForm.amount" :min="0" :precision="2" :controls="false" class="field-compact" /></el-form-item>
       </el-form>
       <template #footer>
         <el-button :disabled="savingAllocate" @click="allocateDialog = false">取消</el-button>
@@ -534,10 +533,10 @@ useLiveRefresh(() => load(true))
       </template>
     </el-dialog>
 
-    <el-dialog v-model="settleDialog" title="登记客户退款" width="480px" :close-on-click-modal="!savingSettle">
+    <el-dialog v-model="settleDialog" title="登记客户退款" width="460px" :close-on-click-modal="!savingSettle">
       <el-form label-position="top">
-        <el-form-item label="退款金额" required><el-input-number v-model="settleForm.settled_amount" :min="0" :precision="2" style="width:100%" /></el-form-item>
-        <el-form-item label="备注"><el-input v-model="settleForm.notes" type="textarea" /></el-form-item>
+        <el-form-item label="退款金额" required><el-input-number v-model="settleForm.settled_amount" :min="0" :precision="2" :controls="false" class="field-compact" /></el-form-item>
+        <el-form-item label="备注"><el-input v-model="settleForm.notes" type="textarea" :rows="2" /></el-form-item>
       </el-form>
       <template #footer>
         <el-button :disabled="savingSettle" @click="settleDialog = false">取消</el-button>
