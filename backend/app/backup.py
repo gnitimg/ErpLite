@@ -6,33 +6,43 @@ from pathlib import Path
 from typing import Any
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from sqlalchemy import Date, DateTime
+from sqlalchemy import Date, DateTime, select
 from sqlalchemy.orm import Session
 
 from .database import PROJECT_ROOT
 from .models import (
+    CustomerCredit,
+    DocumentNumberRule,
     ExternalProcessingBatch,
     InventoryItem,
     Mold,
     OperationLog,
     OrderReturn,
+    OrderShipmentAllocation,
+    Payment,
+    PaymentAllocation,
     ProductBomItem,
     ProductMold,
     ProductionAllocation,
+    ProductionCalendarException,
     ProductionCapability,
     ProductionLine,
+    ProductionMaterialReservation,
     ProductionRun,
     ProductionSetting,
+    PurchaseCommitment,
+    Receivable,
     SalesOrder,
     SalesOrderItem,
     StockReservation,
     StockTransaction,
     StockTransactionItem,
+    User,
 )
 
 
 BACKUP_DIRECTORY = PROJECT_ROOT / "backups"
-BACKUP_SCHEMA_VERSION = 12
+BACKUP_SCHEMA_VERSION = 23
 BACKUP_TABLES = (
     InventoryItem.__table__,
     SalesOrder.__table__,
@@ -40,22 +50,42 @@ BACKUP_TABLES = (
     SalesOrderItem.__table__,
     ProductionLine.__table__,
     ProductionSetting.__table__,
+    DocumentNumberRule.__table__,
     Mold.__table__,
     ProductMold.__table__,
     ProductionCapability.__table__,
     StockReservation.__table__,
     ProductionRun.__table__,
     ProductionAllocation.__table__,
+    ProductionMaterialReservation.__table__,
     StockTransaction.__table__,
     StockTransactionItem.__table__,
+    OrderShipmentAllocation.__table__,
     OrderReturn.__table__,
     ExternalProcessingBatch.__table__,
+    PurchaseCommitment.__table__,
+    ProductionCalendarException.__table__,
+    Receivable.__table__,
+    Payment.__table__,
+    PaymentAllocation.__table__,
+    CustomerCredit.__table__,
+    User.__table__,
     OperationLog.__table__,
 )
 DELETE_TABLES = (
+    CustomerCredit.__table__,
+    PaymentAllocation.__table__,
+    Payment.__table__,
+    Receivable.__table__,
+    User.__table__,
+    DocumentNumberRule.__table__,
+    ProductionCalendarException.__table__,
+    PurchaseCommitment.__table__,
     ExternalProcessingBatch.__table__,
     OrderReturn.__table__,
+    OrderShipmentAllocation.__table__,
     ProductionAllocation.__table__,
+    ProductionMaterialReservation.__table__,
     StockTransactionItem.__table__,
     OperationLog.__table__,
     StockReservation.__table__,
@@ -75,6 +105,21 @@ DELETE_TABLES = (
 
 class BackupError(ValueError):
     pass
+
+
+class BackupRestoreError(RuntimeError):
+    """A validated archive could not be restored completely."""
+
+    def __init__(
+        self,
+        stage: str,
+        message: str,
+        *,
+        safety_backup: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.safety_backup = safety_backup
 
 
 def _json_value(value: Any) -> Any:
@@ -252,6 +297,87 @@ def _load_archive(path: Path) -> dict[str, Any]:
         tables.setdefault("order_returns", [])
         tables.setdefault("external_processing_batches", [])
         payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 12:
+        for row in tables.get("production_runs", []):
+            row.setdefault("scrap_quantity", 0)
+            row.setdefault("termination_reason", "")
+            row.setdefault("terminated_at", None)
+            row.setdefault("workflow_version", 1)
+        tables.setdefault("production_material_reservations", [])
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 13:
+        for row in tables.get("stock_transactions", []):
+            row.setdefault("status", "POSTED")
+            row.setdefault("reversal_of_transaction_id", None)
+            row.setdefault("reversed_by_transaction_id", None)
+        for row in tables.get("stock_transaction_items", []):
+            row.setdefault("inventory_bucket", "FINISHED")
+            row.setdefault("affects_primary_stock", True)
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 14:
+        for row in tables.get("inventory_items", []):
+            row.setdefault("default_external_lead_days", 0)
+        for row in tables.get("order_returns", []):
+            row.setdefault("resolution", "REFUND")
+        for row in tables.get("external_processing_batches", []):
+            row.setdefault("expected_return_at", None)
+        tables.setdefault("purchase_commitments", [])
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 15:
+        for row in tables.get("production_settings", []):
+            row.setdefault("working_weekdays", "1,2,3,4,5")
+        tables.setdefault("production_calendar_exceptions", [])
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 16:
+        for row in tables.get("operation_logs", []):
+            row.setdefault("business_summary", "")
+        tables.setdefault("receivables", [])
+        tables.setdefault("payments", [])
+        tables.setdefault("payment_allocations", [])
+        tables.setdefault("users", [])
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 17:
+        for row in tables.get("sales_order_items", []):
+            row.setdefault("replacement_pending_quantity", 0)
+        for row in tables.get("receivables", []):
+            row.setdefault("related_stock_transaction_id", None)
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 18:
+        tables.setdefault("order_shipment_allocations", [])
+        for row in tables.get("sales_order_items", []):
+            row.setdefault("replacement_shipped_quantity", 0)
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 19:
+        for row in tables.get("external_processing_batches", []):
+            row.setdefault("processing_cost", 0)
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 20:
+        tables.setdefault("customer_credits", [])
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 21:
+        for row in tables.get("order_returns", []):
+            row.setdefault("refund_unit_price_snapshot", None)
+            row.setdefault("return_unit_cost_snapshot", None)
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 22:
+        for row in tables.get("users", []):
+            row.setdefault("navigation_config", "")
+        created_at = payload.get("created_at") or datetime.now().isoformat()
+        tables.setdefault("document_number_rules", [
+            {
+                "id": index,
+                "document_type": document_type,
+                "prefix": document_type,
+                "next_number": 1,
+                "digits": 6,
+                "updated_at": created_at,
+            }
+            for index, document_type in enumerate(
+                ("SO", "ST", "PR", "EP", "RT", "AR", "PAY", "CR"),
+                start=1,
+            )
+        ])
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
     required_names = {table.name for table in BACKUP_TABLES}
     if set(tables) != required_names:
         raise BackupError("备份包含的数据表与当前系统不一致")
@@ -331,6 +457,55 @@ def create_backup_archive(
     return _metadata(target, payload)
 
 
+def _validate_rebuilt_state(db: Session) -> None:
+    """Validate the small set of derived facts required for safe operation."""
+    active_lines = db.scalars(
+        select(SalesOrderItem)
+        .join(SalesOrder, SalesOrder.id == SalesOrderItem.order_id)
+        .where(SalesOrder.status.in_((
+            "CONFIRMED",
+            "WAITING_MATERIALS",
+            "READY_TO_SHIP",
+            "PARTIALLY_SHIPPED",
+        )))
+    ).all()
+    line_ids = [line.id for line in active_lines]
+    reservations = {
+        row.order_item_id: row
+        for row in db.scalars(
+            select(StockReservation).where(StockReservation.order_item_id.in_(line_ids))
+        ).all()
+    } if line_ids else {}
+    for line in active_lines:
+        reservation = reservations.get(line.id)
+        if reservation is None:
+            raise BackupError(f"订单行 {line.id} 缺少库存预留")
+        if reservation.product_id != line.product_id:
+            raise BackupError(f"订单行 {line.id} 的库存预留产品不一致")
+        if int(reservation.quantity or 0) != int(line.reserved_quantity or 0):
+            raise BackupError(f"订单行 {line.id} 的库存预留缓存不一致")
+        if any(float(value or 0) < 0 for value in (
+            line.reserved_quantity,
+            line.pipeline_quantity,
+            line.production_required_quantity,
+        )):
+            raise BackupError(f"订单行 {line.id} 的派生数量无效")
+
+    invalid_allocations = db.scalars(
+        select(ProductionAllocation).where(ProductionAllocation.quantity <= 0)
+    ).first()
+    if invalid_allocations is not None:
+        raise BackupError("生产计划包含无效的非正数分配")
+    invalid_material_reservations = db.scalars(
+        select(ProductionMaterialReservation).where(
+            ProductionMaterialReservation.status == "ACTIVE",
+            ProductionMaterialReservation.quantity <= 0,
+        )
+    ).first()
+    if invalid_material_reservations is not None:
+        raise BackupError("生产计划包含无效的物料预留")
+
+
 def restore_backup_archive(db: Session, path: Path) -> dict[str, Any]:
     payload = _load_archive(path)
     decoded_tables: dict[str, list[dict[str, Any]]] = {}
@@ -338,7 +513,14 @@ def restore_backup_archive(db: Session, path: Path) -> dict[str, Any]:
     for table_name, rows in payload["tables"].items():
         decoded_tables[table_name] = [_decode_row(table_by_name[table_name], row) for row in rows]
 
-    safety_backup = create_backup_archive(db, "PRE_RESTORE", path.name)
+    try:
+        safety_backup = create_backup_archive(db, "PRE_RESTORE", path.name)
+    except Exception as error:
+        raise BackupRestoreError(
+            "PRE_RESTORE",
+            "无法创建恢复前安全备份，恢复操作已取消",
+        ) from error
+
     db.rollback()
     try:
         for table in DELETE_TABLES:
@@ -347,10 +529,22 @@ def restore_backup_archive(db: Session, path: Path) -> dict[str, Any]:
             rows = decoded_tables[table.name]
             if rows:
                 db.execute(table.insert(), rows)
+        from .planning import recalculate_production_plan
+        from .services import rebalance_product_reservations
+
+        product_ids = set(db.scalars(select(InventoryItem.id).where(InventoryItem.kind == "PRODUCT")).all())
+        rebalance_product_reservations(db, product_ids)
+        recalculate_production_plan(db)
+        _validate_rebuilt_state(db)
         db.commit()
-    except Exception:
+    except Exception as error:
         db.rollback()
-        raise
+        db.expire_all()
+        raise BackupRestoreError(
+            "RESTORE_REBUILD_VALIDATE",
+            "备份恢复或派生状态重建失败，数据事务已回滚；系统未将本次操作视为恢复成功，请管理员检查并保留 PRE_RESTORE 安全备份",
+            safety_backup=safety_backup,
+        ) from error
 
     restored = _metadata(path, payload)
     return {

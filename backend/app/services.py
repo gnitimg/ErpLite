@@ -1,20 +1,31 @@
 from datetime import date, datetime
+import hashlib
 import logging
-from uuid import uuid4
+import os
+import secrets
 
 from fastapi import HTTPException, Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from .models import (
+    CustomerCredit,
+    DocumentNumberRule,
+    ExternalProcessingBatch,
     InventoryItem,
     OperationLog,
+    OrderReturn,
+    OrderShipmentAllocation,
+    Payment,
     ProductBomItem,
+    ProductionRun,
+    Receivable,
     SalesOrder,
     SalesOrderItem,
     StockReservation,
     StockTransaction,
     StockTransactionItem,
+    User,
 )
 
 
@@ -74,12 +85,126 @@ def operation_log_dict(log: OperationLog) -> dict:
         "ip_address": log.ip_address,
         "status": log.status,
         "detail": log.detail,
+        "business_summary": log.business_summary or "",
         "created_at": log.created_at.isoformat(),
     }
 
 
-def serial(prefix: str) -> str:
-    return f"{prefix}{datetime.now():%Y%m%d%H%M%S}{uuid4().hex[:4].upper()}"
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    hash_value = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100000)
+    return f"{salt}${hash_value.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    if not stored or "$" not in stored:
+        return False
+    salt, expected_hash = stored.split("$", 1)
+    hash_value = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100000)
+    return secrets.compare_digest(hash_value.hex(), expected_hash)
+
+
+def password_strength_ok(password: str) -> bool:
+    """密码强度：长度≥8 且同时包含字母与数字（大小写、符号不限）。
+
+    初始弱口令 12345678 仅含数字 → 不通过；faac0013 含字母+数字且 8 位 → 通过。
+    """
+    return len(password) >= 8 and any(c.isalpha() for c in password) and any(c.isdigit() for c in password)
+
+
+def ensure_default_admin(db: Session) -> None:
+    """幂等种子默认管理员：不存在时创建 admin/12345678（ADMIN，需首次改密）。
+
+    已存在则不覆盖其密码或标志，避免破坏运维已配置的账号。用户名与初始弱口令
+    可由 ERP_BOOTSTRAP_ADMIN_USER / ERP_BOOTSTRAP_ADMIN_PASSWORD 覆盖；覆盖口令
+    满足强度时不再强制改密。
+    """
+    username = os.getenv("ERP_BOOTSTRAP_ADMIN_USER", "admin").strip() or "admin"
+    initial_password = os.getenv("ERP_BOOTSTRAP_ADMIN_PASSWORD", "12345678")
+    existing = db.scalar(select(User).where(User.username == username))
+    if existing:
+        return
+    db.add(User(
+        username=username,
+        password_hash=hash_password(initial_password),
+        display_name="管理员",
+        role="ADMIN",
+        must_change_password=not password_strength_ok(initial_password),
+    ))
+    db.commit()
+
+
+DOCUMENT_NUMBER_FIELDS = {
+    "SO": SalesOrder.order_no,
+    "ST": StockTransaction.transaction_no,
+    "PR": ProductionRun.run_no,
+    "EP": ExternalProcessingBatch.batch_no,
+    "RT": OrderReturn.return_no,
+    "AR": Receivable.receivable_no,
+    "PAY": Payment.payment_no,
+    "CR": CustomerCredit.credit_no,
+}
+
+
+def next_available_document_number(
+    db: Session,
+    document_type: str,
+    prefix: str,
+    start_number: int,
+    digits: int,
+) -> tuple[int, str]:
+    """Return the first unused number at or after ``start_number``.
+
+    Administrators may reset a sequence to any non-negative value. Existing
+    documents remain immutable, so reused ranges are skipped instead of
+    producing a duplicate-key failure during the next business transaction.
+    """
+    key = document_type.strip().upper()
+    column = DOCUMENT_NUMBER_FIELDS.get(key)
+    number = max(0, int(start_number))
+    while number <= 9_999_999_999:
+        candidate = f"{prefix}{number:0{int(digits)}d}"
+        if column is None or db.scalar(
+            select(column).where(column == candidate).limit(1)
+        ) is None:
+            return number, candidate
+        number += 1
+    raise HTTPException(409, "当前前缀和位数已没有可用的单据编号")
+
+
+def serial(prefix: str, db: Session | None = None) -> str:
+    """生成持久化、可配置且并发安全的业务单号。
+
+    正式业务调用必须传入当前事务的 Session。保留无 Session 的时间型回退，
+    仅兼容外部脚本；应用内所有开单路径均使用数据库序列。
+    """
+    key = prefix.strip().upper()
+    if db is None:
+        return f"{key}{datetime.now():%Y%m%d%H%M%S%f}"
+    rule = db.scalar(
+        select(DocumentNumberRule)
+        .where(DocumentNumberRule.document_type == key)
+        .with_for_update()
+    )
+    if rule is None:
+        rule = DocumentNumberRule(
+            document_type=key,
+            prefix=key,
+            next_number=1,
+            digits=6,
+        )
+        db.add(rule)
+        db.flush()
+    number, result = next_available_document_number(
+        db,
+        key,
+        rule.prefix,
+        int(rule.next_number),
+        int(rule.digits),
+    )
+    rule.next_number = number + 1
+    db.flush()
+    return result
 
 
 def ensure_sku_available(db: Session, sku: str, exclude_id: int | None = None) -> None:
@@ -108,6 +233,7 @@ def item_dict(item: InventoryItem, include_bom: bool = False) -> dict:
         "processing_qty": int(item.processing_qty or 0),
         "requires_external_processing": bool(item.requires_external_processing),
         "external_process_name": item.external_process_name or "",
+        "default_external_lead_days": int(item.default_external_lead_days or 0),
         "sample_stock_qty": item.sample_stock_qty,
         "supply_mode": item.supply_mode if item.kind == "PART" else "STOCK",
         "active": item.active,
@@ -159,12 +285,17 @@ def order_dict(order: SalesOrder) -> dict:
                 "quantity": line.quantity,
                 "shipped_quantity": int(line.shipped_quantity or 0),
                 "returned_quantity": int(line.returned_quantity or 0),
+                "replacement_pending_quantity": int(line.replacement_pending_quantity or 0),
+                "replacement_shipped_quantity": int(line.replacement_shipped_quantity or 0),
                 "returnable_quantity": max(
-                    int(line.shipped_quantity or 0) - int(line.returned_quantity or 0),
+                    int(line.shipped_quantity or 0)
+                    + int(line.replacement_shipped_quantity or 0)
+                    - int(line.returned_quantity or 0),
                     0,
                 ),
                 "remaining_quantity": max(
-                    int(line.quantity) - int(line.shipped_quantity or 0),
+                    int(line.quantity) - int(line.shipped_quantity or 0)
+                    + int(line.replacement_pending_quantity or 0),
                     0,
                 ),
                 "reserved_quantity": line.reserved_quantity or 0,
@@ -187,6 +318,16 @@ def order_dict(order: SalesOrder) -> dict:
 
 
 def transaction_dict(tx: StockTransaction) -> dict:
+    # 换货补发数量（按物料汇总 REPLACEMENT 分配）；关系未预加载时跳过，避免列表接口 N+1。
+    replacement_by_item: dict[int, int] = {}
+    if "shipment_allocations" in tx.__dict__:
+        for allocation in tx.shipment_allocations:
+            if allocation.fulfillment_type == "REPLACEMENT" and allocation.order_item_id:
+                order_item = allocation.order_item
+                if order_item:
+                    replacement_by_item[order_item.product_id] = (
+                        replacement_by_item.get(order_item.product_id, 0) + int(allocation.quantity)
+                    )
     return {
         "id": tx.id,
         "transaction_no": tx.transaction_no,
@@ -209,6 +350,9 @@ def transaction_dict(tx: StockTransaction) -> dict:
         ),
         "operator": tx.operator_snapshot,
         "notes": tx.notes,
+        "status": tx.status or "POSTED",
+        "reversal_of_transaction_id": tx.reversal_of_transaction_id,
+        "reversed_by_transaction_id": tx.reversed_by_transaction_id,
         "lines": [
             {
                 "id": line.id,
@@ -225,6 +369,9 @@ def transaction_dict(tx: StockTransaction) -> dict:
                 "unit_cost": line.unit_cost,
                 "unit_price": line.unit_price_snapshot,
                 "line_total": line.line_total_snapshot,
+                "replacement_quantity": replacement_by_item.get(line.item_id, 0),
+                "inventory_bucket": line.inventory_bucket or "FINISHED",
+                "affects_primary_stock": bool(line.affects_primary_stock),
             }
             for line in tx.lines
         ],
@@ -287,12 +434,14 @@ def create_transaction(
         for item_id, entry in sorted(change_map.items())
     ]
     for item, delta, _unit_cost in normalized_changes:
+        if apply_inventory and not item.active:
+            raise HTTPException(409, f"{item.sku} 已停用，不能进行库存操作")
         if apply_inventory and item.stock_qty + delta < -1e-9:
             raise HTTPException(409, f"{item.name} 库存不足，当前 {item.stock_qty:g} {item.unit}")
 
     related_order = db.get(SalesOrder, related_order_id) if related_order_id else None
     tx = StockTransaction(
-        transaction_no=serial("ST"),
+        transaction_no=serial("ST", db),
         transaction_type=tx_type,
         notes=notes.strip(),
         related_order_id=related_order_id,
@@ -320,10 +469,29 @@ def create_transaction(
     db.flush()
     for item, delta, unit_cost in normalized_changes:
         if apply_inventory:
-            item.stock_qty = round(item.stock_qty + delta, 6)
-        if apply_inventory and delta > 0 and unit_cost > 0:
-            item.cost_price = unit_cost
+            if delta > 0 and unit_cost > 0:
+                old_stock = float(item.stock_qty)
+                old_value = old_stock * float(item.cost_price)
+                new_value = old_value + float(delta) * float(unit_cost)
+                new_stock = old_stock + float(delta)
+                item.stock_qty = round(new_stock, 6)
+                if new_stock > 1e-9:
+                    item.cost_price = round(new_value / new_stock, 2)
+            elif delta < 0 and unit_cost > 0:
+                # 出库/冲销按传入的快照成本退出库存价值：
+                # - 冲销原入库时传原始 unit_cost，库存数量和成本一起回到入库前；
+                # - 普通出库传当前均价，价值按比例减少、均价保持不变。
+                old_stock = float(item.stock_qty)
+                old_value = old_stock * float(item.cost_price)
+                new_value = max(old_value + float(delta) * float(unit_cost), 0)
+                new_stock = old_stock + float(delta)
+                item.stock_qty = round(new_stock, 6)
+                if new_stock > 1e-9:
+                    item.cost_price = round(new_value / new_stock, 2)
+            else:
+                item.stock_qty = round(item.stock_qty + delta, 6)
         price, line_total = (price_snapshots or {}).get(item.id, (None, None))
+        bucket = _infer_inventory_bucket(tx_type, item.kind)
         db.add(StockTransactionItem(
             transaction_id=tx.id,
             item_id=item.id,
@@ -335,9 +503,102 @@ def create_transaction(
             unit_snapshot=item.unit,
             unit_price_snapshot=price,
             line_total_snapshot=line_total,
+            inventory_bucket=bucket,
+            affects_primary_stock=apply_inventory,
         ))
     db.flush()
     return tx
+
+
+def production_run_issue_unit_costs(db: Session, run_id: int) -> dict[int, float]:
+    """批次各零件的领料时刻成本快照（PRODUCTION_OUT 按数量加权平均）。
+
+    退料、完工成本计算都必须用它，而不是完工时点的 part.cost_price。
+    """
+    totals: dict[int, tuple[float, float]] = {}
+    rows = db.execute(
+        select(
+            StockTransactionItem.item_id,
+            StockTransactionItem.quantity_change,
+            StockTransactionItem.unit_cost,
+        )
+        .join(StockTransaction, StockTransaction.id == StockTransactionItem.transaction_id)
+        .where(
+            StockTransaction.related_production_run_id == run_id,
+            StockTransaction.transaction_type == "PRODUCTION_OUT",
+            StockTransaction.status != "REVERSED",
+        )
+    ).all()
+    for item_id, quantity_change, unit_cost in rows:
+        quantity = abs(float(quantity_change or 0))
+        value, weight = totals.get(item_id, (0.0, 0.0))
+        totals[item_id] = (value + quantity * float(unit_cost or 0), weight + quantity)
+    return {
+        item_id: value / weight if weight > 1e-9 else 0.0
+        for item_id, (value, weight) in totals.items()
+    }
+
+
+def production_run_net_material_cost(db: Session, run_id: int) -> float:
+    """批次净材料成本 = Σ(PRODUCTION_OUT |数量|×领料快照成本) − Σ(PRODUCTION_RETURN 数量×快照成本)。
+
+    超产补领的额外 PRODUCTION_OUT 自然计入；少产/终止退料自然扣减。
+    """
+    total = 0.0
+    rows = db.execute(
+        select(
+            StockTransaction.transaction_type,
+            StockTransactionItem.quantity_change,
+            StockTransactionItem.unit_cost,
+        )
+        .join(StockTransactionItem, StockTransactionItem.transaction_id == StockTransaction.id)
+        .where(
+            StockTransaction.related_production_run_id == run_id,
+            StockTransaction.transaction_type.in_(("PRODUCTION_OUT", "PRODUCTION_RETURN")),
+            StockTransaction.status != "REVERSED",
+        )
+    ).all()
+    for tx_type, quantity_change, unit_cost in rows:
+        value = abs(float(quantity_change or 0)) * float(unit_cost or 0)
+        total += value if tx_type == "PRODUCTION_OUT" else -value
+    return round(total, 2)
+
+
+def latest_semi_finished_unit_cost(db: Session, product_id: int, fallback: float) -> float:
+    """产品最近一次半成品入库的单位材料成本快照（外协回厂计价的基础）。"""
+    row = db.execute(
+        select(StockTransactionItem.unit_cost)
+        .join(StockTransaction, StockTransaction.id == StockTransactionItem.transaction_id)
+        .where(
+            StockTransactionItem.item_id == product_id,
+            StockTransaction.transaction_type == "SEMI_FINISHED_IN",
+            StockTransaction.status != "REVERSED",
+        )
+        .order_by(StockTransaction.id.desc())
+        .limit(1)
+    ).first()
+    return float(row[0]) if row and row[0] is not None else float(fallback)
+
+
+def latest_sale_out_unit_cost(db: Session, product_id: int, fallback: float) -> float:
+    """[已弃用] 退货回库计价：最近一次有效销售出库的成本快照。
+
+    被 main.py._order_item_return_unit_cost 取代：剩余物理出库价值池 ÷ 剩余数量，
+    含 ORIGINAL + REPLACEMENT，通过 OrderReturn.return_unit_cost_snapshot 锁定。
+    保留仅供历史参考。
+    """
+    row = db.execute(
+        select(StockTransactionItem.unit_cost)
+        .join(StockTransaction, StockTransaction.id == StockTransactionItem.transaction_id)
+        .where(
+            StockTransactionItem.item_id == product_id,
+            StockTransaction.transaction_type == "SALE_OUT",
+            StockTransaction.status != "REVERSED",
+        )
+        .order_by(StockTransaction.id.desc())
+        .limit(1)
+    ).first()
+    return float(row[0]) if row and row[0] is not None else float(fallback)
 
 
 def load_order(db: Session, order_id: int) -> SalesOrder:
@@ -362,6 +623,28 @@ RESERVATION_STATUSES = (
     "READY_TO_SHIP",
     "PARTIALLY_SHIPPED",
 )
+
+
+def effective_line_demand(line: SalesOrderItem) -> int:
+    """订单行的有效需求 = 原单剩余 + 待补换货。预留、排产、出库上限都用它。"""
+    return (
+        max(int(line.quantity) - int(line.shipped_quantity or 0), 0)
+        + int(line.replacement_pending_quantity or 0)
+    )
+
+
+def _infer_inventory_bucket(tx_type: str, item_kind: str) -> str:
+    if tx_type == "SAMPLE_ADJUST":
+        return "SAMPLE"
+    if tx_type in ("SEMI_FINISHED_IN",):
+        return "SEMI_FINISHED"
+    if tx_type in ("PROCESS_OUT",):
+        return "PROCESSING"
+    if tx_type in ("PRODUCTION_OUT", "PRODUCTION_RETURN", "PURCHASE_IN"):
+        return "RAW"
+    if tx_type in ("ASSEMBLY_IN", "SALE_OUT", "SALE_RETURN_IN", "PROCESS_RETURN_IN"):
+        return "FINISHED"
+    return "FINISHED" if item_kind == "PRODUCT" else "RAW"
 
 
 def rebalance_product_reservations(db: Session, product_ids: set[int] | None = None) -> None:
@@ -402,7 +685,7 @@ def rebalance_product_reservations(db: Session, product_ids: set[int] | None = N
     remaining: dict[int, float] = {}
     for line in lines:
         available = remaining.setdefault(line.product_id, float(line.product.stock_qty))
-        demand = max(int(line.quantity) - int(line.shipped_quantity or 0), 0)
+        demand = effective_line_demand(line)
         reserved_quantity = int(min(demand, max(available, 0)))
         line.reserved_quantity = reserved_quantity
         reservation = reservations.get(line.id)
@@ -426,11 +709,14 @@ def rebalance_product_reservations(db: Session, product_ids: set[int] | None = N
         active_order = db.get(SalesOrder, order_id)
         order_lines = db.scalars(select(SalesOrderItem).where(SalesOrderItem.order_id == order_id)).all()
         if active_order and active_order.status in RESERVATION_STATUSES:
-            all_shipped = all(int(line.shipped_quantity or 0) >= int(line.quantity) for line in order_lines)
+            all_shipped = all(
+                int(line.shipped_quantity or 0) >= int(line.quantity)
+                and int(line.replacement_pending_quantity or 0) <= 0
+                for line in order_lines
+            )
             any_shipped = any(int(line.shipped_quantity or 0) > 0 for line in order_lines)
             all_remaining_reserved = all(
-                int(line.reserved_quantity or 0)
-                >= max(int(line.quantity) - int(line.shipped_quantity or 0), 0)
+                int(line.reserved_quantity or 0) >= effective_line_demand(line)
                 for line in order_lines
             )
             if all_shipped:
@@ -466,7 +752,7 @@ def order_workflow_dict(db: Session, order: SalesOrder) -> dict:
     missing_bom: list[dict] = []
 
     for line in order.items:
-        remaining_quantity = max(int(line.quantity) - int(line.shipped_quantity or 0), 0)
+        remaining_quantity = effective_line_demand(line)
         reserved = min(int(line.reserved_quantity or 0), remaining_quantity)
         other_reserved = reserved_product_quantity(db, line.product_id, order.id)
         free_stock = max(float(line.product.stock_qty) - other_reserved - reserved, 0)
@@ -627,7 +913,7 @@ def seed_demo(db: Session) -> None:
         "系统演示期初库存",
     )
     order = SalesOrder(
-        order_no=serial("SO"), customer_name="上海示例科技", customer_phone="021-5555 0188",
+        order_no=serial("SO", db), customer_name="上海示例科技", customer_phone="021-5555 0188",
         customer_address="上海市浦东新区", status="CONFIRMED", order_date=date.today(), required_date=date.today(), notes="演示客单"
     )
     order.items = [SalesOrderItem(product_id=products[0].id, quantity=3, reference_price=239, unit_price=239, line_total=717)]

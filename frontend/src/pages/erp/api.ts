@@ -1,33 +1,84 @@
 import { onActivated, onBeforeUnmount, onDeactivated, onMounted } from "vue"
+import { backendErrorMessage } from "@/common/utils/api-error"
+import { getToken, removeToken } from "@/common/utils/local-storage"
 
 const clientId = crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`
+
+function redirectToLogin() {
+  const base = import.meta.env.BASE_URL || "/"
+  window.location.href = `${base.endsWith("/") ? base : `${base}/`}#/login`
+}
+
+export class ApiError extends Error {
+  status: number
+  detail: unknown
+
+  constructor(status: number, message: string, detail: unknown = null) {
+    super(message)
+    this.name = "ApiError"
+    this.status = status
+    this.detail = detail
+  }
+}
+
+async function responseError(response: Response) {
+  let detail: unknown = null
+  let message = `请求失败（${response.status}）`
+  try {
+    const data = await response.json()
+    detail = data.detail
+    message = backendErrorMessage(data, message)
+  } catch {
+    // Keep the HTTP fallback message.
+  }
+  return new ApiError(response.status, message, detail)
+}
+
+function bearerHeaders(extra: Record<string, string> = {}) {
+  const token = getToken()
+  return {
+    "X-ERP-Client-ID": clientId,
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...extra
+  }
+}
 
 export async function api<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
     ...options,
     headers: {
       "Content-Type": "application/json",
-      "X-ERP-Client-ID": clientId,
-      ...(options.headers || {})
+      ...bearerHeaders(),
+      ...(options.headers as Record<string, string> | undefined || {})
     }
   })
-  if (!response.ok) {
-    let message = `请求失败（${response.status}）`
-    try {
-      const data = await response.json()
-      message = typeof data.detail === "string" ? data.detail : message
-    } catch {
-      // Keep the HTTP fallback message.
-    }
-    throw new Error(message)
+  if (response.status === 401) {
+    removeToken()
+    redirectToLogin()
   }
+  if (!response.ok) throw await responseError(response)
   return response.status === 204 ? (undefined as T) : response.json()
+}
+
+/** 下载文件：带 Bearer 头取回二进制（浏览器直链无法携带 Authorization）。 */
+export async function apiBlob(path: string, options: RequestInit = {}): Promise<Blob> {
+  const response = await fetch(path, {
+    ...options,
+    headers: {
+      ...bearerHeaders(),
+      ...(options.headers as Record<string, string> | undefined || {})
+    }
+  })
+  if (response.status === 401) {
+    removeToken()
+    redirectToLogin()
+  }
+  if (!response.ok) throw await responseError(response)
+  return response.blob()
 }
 
 export interface DataChangeEvent {
   id: number
-  path: string
-  method: string
   source: string
   occurred_at: string
 }
@@ -148,11 +199,13 @@ export const txLabels: Record<string, string> = {
   PROCESS_OUT: "外协加工出库",
   PROCESS_RETURN_IN: "外协回厂入库",
   SALE_RETURN_IN: "客户退货入库",
-  PRODUCTION_OUT: "生产耗用出库",
+  PRODUCTION_OUT: "生产领料出库",
+  PRODUCTION_RETURN: "生产退料入库",
   MANUAL_OUT: "手工出库",
   GENERAL_OUT: "普通出库",
   SALE_OUT: "客单出库",
-  SAMPLE_ADJUST: "样品调整"
+  SAMPLE_ADJUST: "样品调整",
+  REVERSAL: "冲销"
 }
 
 export const statusMap: Record<string, { label: string, type: string }> = {

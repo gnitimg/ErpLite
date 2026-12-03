@@ -8,7 +8,9 @@ logs/
 /.run.*.log
 backups/
 .erp.pid
+.erp-runtime/
 .mysql-data/
+mysql-data/
 .mysql-undo/
 .mysql-undo-recovery-*/
 .mysql-initialized
@@ -17,3 +19,6 @@ backups/
 .DS_Store
 .codeartsdoer/
 .pytest_cache/
+.pytest_tmp/
+.audit_tmp/
+Thumbs.db

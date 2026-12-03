@@ -2,12 +2,11 @@
 import { ElMessage, ElMessageBox } from "element-plus"
 import { computed, onMounted, reactive, ref } from "vue"
 import { useRouter } from "vue-router"
-import { api, formatDate, money, productQty, qty, statusMap, useLiveRefresh } from "./api"
+import { api, ApiError, formatDate, money, productQty, qty, statusMap, useLiveRefresh } from "./api"
 import ListToolbar from "./components/ListToolbar.vue"
 import QuantityInput from "./components/QuantityInput.vue"
 
 const router = useRouter()
-
 const loading = ref(false)
 const saving = ref(false)
 const drawer = ref(false)
@@ -17,8 +16,20 @@ const workflowLoading = ref(false)
 const workflow = ref<any>(null)
 const returnHistory = ref<any[]>([])
 const returnSaving = ref(false)
-const shipmentDrawer = ref(false)
-const shipmentForm = reactive({ items: [] as any[], notes: "" })
+type CancelDisposition = "cancel_runs" | "convert_to_replenishment" | "keep_runs"
+interface CancelRun { id: number, run_no: string, planned_quantity: number }
+interface CancelConflict {
+  message: string
+  locked_planned_runs: CancelRun[]
+  running_runs: CancelRun[]
+  options: Array<{ value: CancelDisposition, label: string }>
+}
+
+const cancelConflictDialog = ref(false)
+const cancelConflict = ref<CancelConflict | null>(null)
+const cancelDisposition = ref<CancelDisposition>("cancel_runs")
+const cancelSubmitting = ref(false)
+const cancelOrder = ref<any>(null)
 const activeOrder = ref<any>(null)
 const activeDetailTab = ref("overview")
 const rows = ref<any[]>([])
@@ -26,7 +37,7 @@ const products = ref<any[]>([])
 const keyword = ref("")
 const filters = reactive({ status: "", dateRange: [] as string[] })
 const today = () => new Date().toISOString().slice(0, 10)
-const returnForm = reactive({ occurred_date: today(), notes: "", items: [] as any[] })
+const returnForm = reactive({ occurred_date: today(), notes: "", resolution: "REFUND", items: [] as any[] })
 function emptyOrderForm() {
   return {
     customer_name: "",
@@ -135,6 +146,7 @@ async function openWorkflow(row: any) {
     returnHistory.value = history
     returnForm.occurred_date = today()
     returnForm.notes = ""
+    returnForm.resolution = "REFUND"
     returnForm.items = row.items.map((line: any) => ({
       order_item_id: line.id,
       product_name: line.product_name,
@@ -165,9 +177,9 @@ async function submitReturn() {
   try {
     await api(`/api/orders/${activeOrder.value.id}/returns`, {
       method: "POST",
-      body: JSON.stringify({ items, occurred_date: returnForm.occurred_date, notes: returnForm.notes })
+      body: JSON.stringify({ items, occurred_date: returnForm.occurred_date, resolution: returnForm.resolution, notes: returnForm.notes })
     })
-    ElMessage.success("退货已登记；勾选入库的产品已生成退货入库单")
+    ElMessage.success(returnForm.resolution === "REFUND" ? "退款退货已登记" : "换货退货已登记")
     await load(true)
     const refreshed = rows.value.find(row => row.id === activeOrder.value.id)
     if (refreshed) await openWorkflow(refreshed)
@@ -178,11 +190,60 @@ async function submitReturn() {
     returnSaving.value = false
   }
 }
+function isCancelConflict(value: unknown): value is CancelConflict {
+  if (!value || typeof value !== "object") return false
+  const detail = value as Partial<CancelConflict>
+  return Array.isArray(detail.options)
+    && Array.isArray(detail.locked_planned_runs)
+    && Array.isArray(detail.running_runs)
+}
+
+function cancelDispositionHint(value: CancelDisposition) {
+  const hints: Record<CancelDisposition, string> = {
+    cancel_runs: "取消仅服务本客单、尚未开工的计划；共享计划按剩余订单数量缩量。",
+    convert_to_replenishment: "保留生产数量，转为企业主动补充成品库存。",
+    keep_runs: "保留当前生产计划，只解除它与本客单的需求关联。"
+  }
+  return hints[value]
+}
+
+function openCancelConflict(row: any, detail: CancelConflict) {
+  cancelOrder.value = row
+  cancelConflict.value = detail
+  cancelDisposition.value = detail.locked_planned_runs.length ? (detail.options[0]?.value || "cancel_runs") : "keep_runs"
+  cancelConflictDialog.value = true
+}
+
+async function refreshOrderAfterAction(row: any) {
+  await load()
+  if (workflowDrawer.value && activeOrder.value?.id === row.id) {
+    await openWorkflow(rows.value.find(x => x.id === row.id) || row)
+  }
+}
+
+async function submitCancelDisposition() {
+  if (!cancelOrder.value || !cancelConflict.value) return
+  cancelSubmitting.value = true
+  try {
+    await api(`/api/orders/${cancelOrder.value.id}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ disposition: cancelDisposition.value })
+    })
+    cancelConflictDialog.value = false
+    ElMessage.success("取消客单成功")
+    await refreshOrderAfterAction(cancelOrder.value)
+  } catch (error: any) {
+    ElMessage.error(error.message)
+  } finally {
+    cancelSubmitting.value = false
+  }
+}
+
 async function action(row: any, type: "confirm" | "ship-all" | "cancel") {
   const labels = {
-    confirm: "确认客单、预留库存并计算 ETA",
+    "confirm": "确认客单、预留库存并计算 ETA",
     "ship-all": "将全部剩余产品出库",
-    cancel: "取消客单"
+    "cancel": "取消客单"
   }
   try {
     await ElMessageBox.confirm(`确定${labels[type]}“${row.order_no}”吗？`, "客单操作", {
@@ -190,60 +251,26 @@ async function action(row: any, type: "confirm" | "ship-all" | "cancel") {
     })
     await api(`/api/orders/${row.id}/${type}`, { method: "POST" })
     ElMessage.success(`${labels[type]}成功`)
-    await load()
-    if (workflowDrawer.value && activeOrder.value?.id === row.id) {
-      await openWorkflow(rows.value.find(x => x.id === row.id) || row)
-    }
+    await refreshOrderAfterAction(row)
   } catch (error: any) {
-    if (error !== "cancel") ElMessage.error(error.message)
+    if (error === "cancel") return
+    if (type === "cancel" && error instanceof ApiError && error.status === 409 && isCancelConflict(error.detail)) {
+      openCancelConflict(row, error.detail)
+      return
+    }
+    ElMessage.error(error.message)
   }
-}
-function openShipment(row: any) {
-  activeOrder.value = row
-  shipmentForm.items = row.items
-    .filter((line: any) => Number(line.remaining_quantity) > 0)
-    .map((line: any) => ({
-      order_item_id: line.id,
-      product_name: line.product_name,
-      remaining_quantity: Number(line.remaining_quantity),
-      reserved_quantity: Number(line.reserved_quantity),
-      quantity: Math.min(Number(line.remaining_quantity), Number(line.reserved_quantity))
-    }))
-  shipmentForm.notes = ""
-  shipmentDrawer.value = true
 }
 function openStockDocument(row: any) {
   workflowDrawer.value = false
-  router.push({ path: "/operations/stock-operations", query: { order_id: row.id } })
+  router.push({ path: "/lite-stock-documents/list", query: { order_id: row.id } })
 }
 function viewOutboundDocuments(row: any) {
   workflowDrawer.value = false
   router.push({
-    path: "/logs/outbound-documents",
+    path: "/lite-orders/documents",
     query: { keyword: row.order_no, scope: "PRODUCT" }
   })
-}
-function fillShipmentLine(line: any) {
-  line.quantity = Math.min(Number(line.remaining_quantity), Number(line.reserved_quantity))
-}
-async function submitShipment() {
-  const items = shipmentForm.items
-    .filter(line => Number(line.quantity) > 0)
-    .map(line => ({ order_item_id: line.order_item_id, quantity: Number(line.quantity) }))
-  if (!items.length) return ElMessage.warning("请填写至少一项出库数量")
-  try {
-    await api(`/api/orders/${activeOrder.value.id}/ship`, {
-      method: "POST",
-      body: JSON.stringify({ items, notes: shipmentForm.notes })
-    })
-    ElMessage.success("出库成功，销售出库单已自动生成")
-    shipmentDrawer.value = false
-    await load()
-    const refreshed = rows.value.find(row => row.id === activeOrder.value.id)
-    if (refreshed && workflowDrawer.value) await openWorkflow(refreshed)
-  } catch (error: any) {
-    ElMessage.error(error.message)
-  }
 }
 onMounted(load)
 useLiveRefresh(async () => {
@@ -539,7 +566,7 @@ useLiveRefresh(async () => {
           </el-tab-pane>
           <el-tab-pane name="inventory">
             <template #label>
-              <span class="detail-tab-label">库存与交付</span>
+              <span class="detail-tab-label">库存、生产与 ETA</span>
             </template>
             <div v-if="workflow" class="detail-page">
               <div class="detail-section-head detail-section-head-first">
@@ -558,8 +585,8 @@ useLiveRefresh(async () => {
                         'WAITING_MATERIALS',
                         'READY_TO_SHIP',
                         'PARTIALLY_SHIPPED',
-                        'FULFILLED'
-                      ].includes(workflow.status)
+                        'FULFILLED',
+                      ].includes(workflow.status),
                     }"
                   >
                     3 零件采购/备料
@@ -582,7 +609,7 @@ useLiveRefresh(async () => {
                 show-icon
               />
               <div class="detail-section-head">
-                <strong>产品库存与预留</strong>
+                <strong>每个产品如何满足订单</strong>
               </div>
               <el-table :data="workflow.product_lines" border empty-text="暂无产品库存信息">
                 <el-table-column label="产品" min-width="220">
@@ -590,12 +617,6 @@ useLiveRefresh(async () => {
                     <div class="sku-cell">
                       <strong>{{ row.name }}</strong><span>{{ row.sku }}</span>
                     </div>
-                  </template>
-                </el-table-column><el-table-column label="交期优先级" width="140" align="center">
-                  <template #default="{ row }">
-                    <el-tag :type="row.waiting_for_earlier_orders ? 'warning' : 'success'" size="small">
-                      第 {{ row.priority_rank }} / {{ row.priority_total }} 位
-                    </el-tag>
                   </template>
                 </el-table-column><el-table-column label="订单数量" width="120" align="right">
                   <template #default="{ row }">
@@ -609,29 +630,19 @@ useLiveRefresh(async () => {
                   <template #default="{ row }">
                     {{ productQty(row.remaining_quantity) }}
                   </template>
-                </el-table-column><el-table-column label="当前成品" width="105" align="right">
+                </el-table-column><el-table-column label="现有成品" width="105" align="right">
                   <template #default="{ row }">
                     {{ productQty(row.current_stock) }}
                   </template>
-                </el-table-column><el-table-column label="其他客单占用" width="120" align="right">
-                  <template #default="{ row }">
-                    <b :class="row.reserved_by_other_orders ? 'number-negative' : ''">
-                      {{ productQty(row.reserved_by_other_orders) }}
-                    </b>
-                  </template>
-                </el-table-column><el-table-column label="已预留" width="105" align="right">
+                </el-table-column><el-table-column label="库存满足" width="105" align="right">
                   <template #default="{ row }">
                     <b class="number-positive">{{ productQty(row.reserved_quantity) }}</b>
                   </template>
-                </el-table-column><el-table-column label="半成品/在途" width="125" align="right">
-                  <template #default="{ row }">
-                    {{ productQty(row.pipeline_quantity) }}
-                  </template>
-                </el-table-column><el-table-column label="需生产" width="120" align="right">
+                </el-table-column><el-table-column label="待生产" width="120" align="right">
                   <template #default="{ row }">
                     <b :class="row.production_required ? 'number-negative' : ''">{{ productQty(row.production_required) }}</b>
                   </template>
-                </el-table-column><el-table-column label="预计满足" width="170">
+                </el-table-column><el-table-column label="预计可交" min-width="180">
                   <template #default="{ row }">
                     <div class="sku-cell">
                       <strong :class="row.eta_reliable ? '' : 'number-negative'">
@@ -648,11 +659,11 @@ useLiveRefresh(async () => {
           </el-tab-pane>
           <el-tab-pane name="materials">
             <template #label>
-              <span class="detail-tab-label">零件与备料 <el-badge v-if="workflow?.material_lines?.length" :value="workflow.material_lines.length" /></span>
+              <span class="detail-tab-label">原料与采购 <el-badge v-if="workflow?.material_lines?.length" :value="workflow.material_lines.length" /></span>
             </template>
             <div v-if="workflow" class="detail-page">
               <div class="detail-section-head detail-section-head-first">
-                <strong>零件需求与采购</strong>
+                <strong>生产缺口所需原料</strong>
               </div>
               <el-alert v-if="workflow.next_action === 'PURCHASE'" title="存在零件缺口：按单采购零件应优先采购，其余零件办理常规入库后可重新检查。" type="warning" :closable="false" show-icon />
               <el-alert
@@ -663,7 +674,7 @@ useLiveRefresh(async () => {
                 show-icon
               />
               <el-table :data="workflow.material_lines" border empty-text="当前无需额外生产，或暂无 BOM 零件需求">
-                <el-table-column label="零件" min-width="230">
+                <el-table-column label="原料" min-width="230">
                   <template #default="{ row }">
                     <div class="sku-cell">
                       <strong>{{ row.name }}</strong><span>{{ row.sku }}</span>
@@ -675,15 +686,15 @@ useLiveRefresh(async () => {
                       {{ row.supply_mode === 'BUY_TO_ORDER' ? '按单采购' : '库存备料' }}
                     </el-tag>
                   </template>
-                </el-table-column><el-table-column label="需要" width="120" align="right">
+                </el-table-column><el-table-column label="生产需求" width="120" align="right">
                   <template #default="{ row }">
                     {{ qty(row.required_quantity) }}
                   </template>
-                </el-table-column><el-table-column label="现有" width="120" align="right">
+                </el-table-column><el-table-column label="当前库存" width="120" align="right">
                   <template #default="{ row }">
                     {{ qty(row.available_stock) }}
                   </template>
-                </el-table-column><el-table-column label="缺口" width="120" align="right">
+                </el-table-column><el-table-column label="采购缺口" width="120" align="right">
                   <template #default="{ row }">
                     <b :class="row.shortage_quantity ? 'number-negative' : 'number-positive'">{{ qty(row.shortage_quantity) }}</b>
                   </template>
@@ -700,7 +711,7 @@ useLiveRefresh(async () => {
                 <strong>登记客户退货</strong>
               </div>
               <el-alert
-                title="退货数量不能超过该产品累计已出库且尚未退回的数量；只有勾选“退回成品库存”才会增加库存并生成退货入库单。"
+                title="选择退款退货或换货，并填写本次实际退回数量。只有确认退回库存的合格品才会增加成品库存。"
                 type="info"
                 :closable="false"
                 show-icon
@@ -708,7 +719,9 @@ useLiveRefresh(async () => {
               <el-table :data="returnForm.items" border style="margin-top: 16px" empty-text="该订单没有可登记的产品">
                 <el-table-column label="产品" min-width="220">
                   <template #default="{ row }">
-                    <div class="sku-cell"><strong>{{ row.product_name }}</strong><span>{{ row.product_sku }}</span></div>
+                    <div class="sku-cell">
+                      <strong>{{ row.product_name }}</strong><span>{{ row.product_sku }}</span>
+                    </div>
                   </template>
                 </el-table-column>
                 <el-table-column prop="shipped_quantity" label="累计出库" width="105" align="right" />
@@ -721,14 +734,22 @@ useLiveRefresh(async () => {
                 </el-table-column>
                 <el-table-column label="库存处理" width="145">
                   <template #default="{ row }">
-                    <el-checkbox v-model="row.restock" :disabled="!row.returnable_quantity">退回成品库存</el-checkbox>
+                    <el-checkbox v-model="row.restock" :disabled="!row.returnable_quantity">
+                      合格品回库
+                    </el-checkbox>
                   </template>
                 </el-table-column>
               </el-table>
               <div class="return-form-footer">
+                <el-select v-model="returnForm.resolution" style="width: 120px">
+                  <el-option label="退款退货" value="REFUND" />
+                  <el-option label="换货退货" value="REPLACE" />
+                </el-select>
                 <el-date-picker v-model="returnForm.occurred_date" type="date" value-format="YYYY-MM-DD" placeholder="退货日期" />
                 <el-input v-model="returnForm.notes" placeholder="退货原因或备注" clearable />
-                <el-button type="primary" :loading="returnSaving" @click="submitReturn">登记退货</el-button>
+                <el-button type="primary" :loading="returnSaving" @click="submitReturn">
+                  登记退货
+                </el-button>
               </div>
               <div class="detail-section-head">
                 <strong>退货记录</strong>
@@ -736,16 +757,40 @@ useLiveRefresh(async () => {
               <el-table :data="returnHistory" border empty-text="暂无退货记录">
                 <el-table-column prop="return_no" label="退货单号" min-width="185" />
                 <el-table-column label="产品" min-width="190">
-                  <template #default="{ row }">{{ row.product_name }} · {{ row.product_sku }}</template>
+                  <template #default="{ row }">
+                    {{ row.product_name }} · {{ row.product_sku }}
+                  </template>
                 </el-table-column>
                 <el-table-column label="数量" width="110" align="right">
-                  <template #default="{ row }">{{ productQty(row.quantity) }} {{ row.unit }}</template>
+                  <template #default="{ row }">
+                    {{ productQty(row.quantity) }} {{ row.unit }}
+                  </template>
+                </el-table-column>
+                <el-table-column label="类型" width="100">
+                  <template #default="{ row }">
+                    <el-tag :type="row.resolution === 'REFUND' ? 'warning' : 'primary'" size="small">
+                      {{ row.resolution === 'REFUND' ? '退款' : '换货' }}
+                    </el-tag>
+                  </template>
                 </el-table-column>
                 <el-table-column label="库存处理" width="120">
-                  <template #default="{ row }"><el-tag :type="row.restocked ? 'success' : 'info'" size="small">{{ row.restocked ? '已入库' : '不入库' }}</el-tag></template>
+                  <template #default="{ row }">
+                    <el-tag :type="row.restocked ? 'success' : 'info'" size="small">
+                      {{ row.restocked ? '已入库' : '不入库' }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column label="退款金额 / 换货" min-width="180">
+                  <template #default="{ row }">
+                    <span v-if="row.resolution === 'REPLACE'">换货补发</span>
+                    <span v-else-if="row.refund_unit_price_snapshot == null">—</span>
+                    <span v-else>{{ money(row.refund_unit_price_snapshot) }} / 件，合计 {{ money(row.refund_total) }}</span>
+                  </template>
                 </el-table-column>
                 <el-table-column label="日期" width="120">
-                  <template #default="{ row }">{{ formatDate(row.occurred_at) }}</template>
+                  <template #default="{ row }">
+                    {{ formatDate(row.occurred_at) }}
+                  </template>
                 </el-table-column>
               </el-table>
             </div>
@@ -754,44 +799,68 @@ useLiveRefresh(async () => {
       </div>
     </el-drawer>
 
-    <el-drawer v-model="shipmentDrawer" title="订单出库" size="min(620px, 96vw)">
-      <el-alert title="只能使用当前为本订单预留的库存；每次提交都会生成一张独立销售出库单。" type="info" :closable="false" show-icon />
-      <el-table :data="shipmentForm.items" border style="margin-top: 18px">
-        <el-table-column prop="product_name" label="产品" min-width="180" />
-        <el-table-column prop="remaining_quantity" label="剩余" width="90" align="right" />
-        <el-table-column prop="reserved_quantity" label="可出" width="90" align="right" />
-        <el-table-column label="本次出库" width="150">
-          <template #default="{ row }">
-            <QuantityInput
-              v-model="row.quantity"
-              integer
-              :min="0"
-              :max="Math.min(row.remaining_quantity, row.reserved_quantity)"
-            />
-          </template>
-        </el-table-column>
-        <el-table-column label="快捷" width="100">
-          <template #default="{ row }">
-            <el-button link type="primary" @click="fillShipmentLine(row)">
-              本产品全部
-            </el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-      <el-form label-position="top" style="margin-top: 18px">
-        <el-form-item label="备注">
-          <el-input v-model="shipmentForm.notes" type="textarea" :rows="3" />
-        </el-form-item>
-      </el-form>
-      <div class="drawer-footer">
-        <el-button @click="shipmentDrawer = false">
-          取消
-        </el-button>
-        <el-button type="primary" @click="submitShipment">
-          确认出库并生成出库单
-        </el-button>
+    <el-dialog
+      v-model="cancelConflictDialog"
+      title="取消客单前处理生产计划"
+      width="min(560px, 92vw)"
+      :close-on-click-modal="!cancelSubmitting"
+      destroy-on-close
+    >
+      <el-alert
+        :title="cancelConflict?.message || '该客单存在关联生产计划，请先选择处置方式。'"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
+      <div v-if="cancelConflict" class="cancel-plan-summary">
+        <div v-if="cancelConflict.locked_planned_runs.length" class="cancel-run-group">
+          <span>已排定未开工</span>
+          <el-tag v-for="run in cancelConflict.locked_planned_runs" :key="run.id" type="warning" effect="plain">
+            {{ run.run_no }} · {{ productQty(run.planned_quantity) }}
+          </el-tag>
+        </div>
+        <div v-if="cancelConflict.running_runs.length" class="cancel-run-group">
+          <span>正在生产</span>
+          <el-tag v-for="run in cancelConflict.running_runs" :key="run.id" type="primary" effect="light">
+            {{ run.run_no }} · {{ productQty(run.planned_quantity) }}
+          </el-tag>
+        </div>
+        <el-alert
+          v-if="cancelConflict.running_runs.length"
+          title="正在生产的计划不会被强制停止；取消客单后只解除订单关联。"
+          type="info"
+          :closable="false"
+          show-icon
+        />
       </div>
-    </el-drawer>
+      <div v-if="cancelConflict?.locked_planned_runs.length" class="cancel-disposition-section">
+        <div class="cancel-disposition-title">
+          请选择未开工计划的处理方式
+        </div>
+        <el-radio-group v-model="cancelDisposition" class="cancel-disposition-list">
+          <el-radio
+            v-for="option in cancelConflict.options"
+            :key="option.value"
+            :value="option.value"
+            border
+            class="cancel-disposition-option"
+          >
+            <span class="cancel-option-copy">
+              <strong>{{ option.label }}</strong>
+              <small>{{ cancelDispositionHint(option.value) }}</small>
+            </span>
+          </el-radio>
+        </el-radio-group>
+      </div>
+      <template #footer>
+        <el-button :disabled="cancelSubmitting" @click="cancelConflictDialog = false">
+          暂不取消
+        </el-button>
+        <el-button type="danger" :loading="cancelSubmitting" @click="submitCancelDisposition">
+          确认取消客单
+        </el-button>
+      </template>
+    </el-dialog>
 
     <el-drawer v-model="drawer" title="新建客户订单" size="min(760px, 96vw)">
       <el-form label-position="top">
@@ -883,6 +952,58 @@ useLiveRefresh(async () => {
 </template>
 
 <style scoped>
+.cancel-plan-summary {
+  display: grid;
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.cancel-run-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.cancel-run-group > span {
+  width: 104px;
+  color: var(--el-text-color-secondary);
+}
+
+.cancel-disposition-section {
+  margin-top: 16px;
+}
+
+.cancel-disposition-title {
+  margin-bottom: 10px;
+  color: var(--el-text-color-regular);
+  font-weight: 600;
+}
+
+.cancel-disposition-list {
+  display: grid;
+  gap: 10px;
+  width: 100%;
+}
+
+.cancel-disposition-option {
+  width: 100%;
+  height: auto;
+  min-height: 66px;
+  margin: 0;
+  padding: 12px 16px;
+  white-space: normal;
+}
+
+.cancel-option-copy {
+  display: grid;
+  gap: 4px;
+  line-height: 1.45;
+}
+
+.cancel-option-copy small {
+  color: var(--el-text-color-secondary);
+}
 .return-form-footer {
   display: grid;
   grid-template-columns: 160px minmax(220px, 1fr) auto;

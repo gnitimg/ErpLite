@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ElMessage } from "element-plus"
 import { computed, onMounted, reactive, ref, watch } from "vue"
-import { useRoute } from "vue-router"
+import { useRoute, useRouter } from "vue-router"
 import { api, money, productQty, stockQty, useLiveRefresh } from "./api"
 import ListToolbar from "./components/ListToolbar.vue"
 
 const loading = ref(false)
 const route = useRoute()
+const router = useRouter()
 const rows = ref<any[]>([])
 const filterDrawer = ref(false)
 const inboundDrawer = ref(false)
@@ -15,12 +16,17 @@ const activePart = ref<any>(null)
 const keyword = ref("")
 const filters = reactive({ stockStatus: "" })
 const inboundForm = reactive({ quantity: 1, unit_cost: 0, notes: "" })
-const kind = computed(() => route.meta.inventoryKind === "PRODUCT" ? "PRODUCT" : "PART")
-const pageTitle = computed(() => kind.value === "PRODUCT" ? "产品库存" : "零件库存")
+const activeKind = ref<"PART" | "PRODUCT">(route.query.tab === "products" ? "PRODUCT" : "PART")
+const routeKind = computed(() => String(route.meta.inventoryKind || "PART"))
+const showKindTabs = computed(() => routeKind.value === "ALL")
+const kind = computed<"PART" | "PRODUCT">(() => showKindTabs.value
+  ? activeKind.value
+  : routeKind.value === "PRODUCT" ? "PRODUCT" : "PART")
+const pageTitle = computed(() => showKindTabs.value ? "库存总览" : kind.value === "PRODUCT" ? "成品库存" : "原料库存")
 const activeFilterCount = computed(() => Number(Boolean(filters.stockStatus)))
 const displayQty = (value: number) => stockQty(value, kind.value === "PRODUCT")
 const shortageValue = (row: any) => Math.max(Number(row.shortage_qty || 0), 0)
-const gapValue = (row: any) => shortageValue(row) > 0 ? -shortageValue(row) : 0
+const gapValue = (row: any) => shortageValue(row)
 function stockLevelPercent(row: any) {
   const stock = Math.max(Number(row.stock_qty || 0), 0)
   const safety = Math.max(Number(row.min_stock || 0), 0)
@@ -55,6 +61,10 @@ function resetFilters() {
   filters.stockStatus = ""
   applyFilters()
 }
+function selectKind(value: string | number) {
+  const tab = value === "PRODUCT" ? "products" : "materials"
+  router.replace({ query: { ...route.query, tab } })
+}
 function openInbound(row: any) {
   activePart.value = row
   inboundForm.quantity = Number(row.shortage_qty) > 0
@@ -63,7 +73,7 @@ function openInbound(row: any) {
   inboundForm.unit_cost = Number(row.cost_price || 0)
   inboundForm.notes = Number(row.shortage_qty) > 0
     ? `补足当前订单生产缺口 ${displayQty(row.shortage_qty)} ${row.unit}`
-    : "零件快捷入库"
+    : "原料快捷入库"
   inboundDrawer.value = true
 }
 async function submitInbound() {
@@ -82,7 +92,7 @@ async function submitInbound() {
         consume_bom: false
       })
     })
-    ElMessage.success("零件已入库，入库单和缺口数量已自动更新")
+    ElMessage.success("原料已入库，入库单和缺口数量已自动更新")
     inboundDrawer.value = false
     await load()
   } catch (error: any) {
@@ -92,7 +102,13 @@ async function submitInbound() {
   }
 }
 onMounted(load)
-watch(() => route.name, () => load())
+watch(kind, () => {
+  filters.stockStatus = ""
+  load()
+})
+watch(() => route.query.tab, (value) => {
+  if (showKindTabs.value) activeKind.value = value === "products" ? "PRODUCT" : "PART"
+})
 useLiveRefresh(() => load(true))
 </script>
 
@@ -108,8 +124,19 @@ useLiveRefresh(() => load(true))
       @refresh="load"
     />
     <div class="content-card">
-      <div class="card-head">
+      <div class="card-head inventory-card-head">
         <h3>{{ pageTitle }}</h3>
+        <div v-if="showKindTabs" class="inventory-head-actions">
+          <el-segmented
+            v-model="activeKind"
+            :options="[
+              { label: '原料', value: 'PART' },
+              { label: '成品', value: 'PRODUCT' },
+            ]"
+            class="inventory-kind-switch"
+            @change="selectKind"
+          />
+        </div>
       </div>
       <el-table v-loading="loading" :data="rows">
         <el-table-column label="物料" min-width="210">
@@ -127,20 +154,6 @@ useLiveRefresh(() => load(true))
             {{ row.unit }}
           </template>
         </el-table-column>
-        <el-table-column v-if="kind === 'PRODUCT'" label="半成品" width="105" align="right">
-          <template #default="{ row }">
-            <b :class="row.semi_finished_qty ? 'number-positive' : ''">
-              {{ productQty(row.semi_finished_qty) }}
-            </b>
-          </template>
-        </el-table-column>
-        <el-table-column v-if="kind === 'PRODUCT'" label="外协在途" width="105" align="right">
-          <template #default="{ row }">
-            <b :class="row.processing_qty ? 'number-positive' : ''">
-              {{ productQty(row.processing_qty) }}
-            </b>
-          </template>
-        </el-table-column>
         <el-table-column v-if="kind === 'PRODUCT'" label="客单预留" width="105" align="right">
           <template #default="{ row }">
             {{ productQty(row.reserved_qty) }}
@@ -155,12 +168,14 @@ useLiveRefresh(() => load(true))
         </el-table-column>
         <el-table-column width="125" align="right">
           <template #header>
-            <span>订单缺口</span>
+            <span>{{ kind === 'PRODUCT' ? '待生产' : '采购缺口' }}</span>
             <el-tooltip
-              content="按全部未完成客单汇总；0 表示订单已被库存或在途覆盖，负数表示仍需采购或生产。"
+              content="按全部未完成订单汇总；0 表示当前无需补充，大于 0 表示仍需生产或采购。"
               placement="top"
             >
-              <el-icon class="column-help"><QuestionFilled /></el-icon>
+              <el-icon class="column-help">
+                <QuestionFilled />
+              </el-icon>
             </el-tooltip>
           </template>
           <template #default="{ row }">
@@ -230,17 +245,17 @@ useLiveRefresh(() => load(true))
 
     <el-drawer
       v-model="inboundDrawer"
-      title="零件快捷入库"
+      title="原料快捷入库"
       size="min(520px, 96vw)"
     >
       <el-descriptions v-if="activePart" :column="1" border>
-        <el-descriptions-item label="零件">
+        <el-descriptions-item label="原料">
           {{ activePart.sku }} · {{ activePart.name }}
         </el-descriptions-item>
         <el-descriptions-item label="当前库存">
           {{ displayQty(activePart.stock_qty) }} {{ activePart.unit }}
         </el-descriptions-item>
-        <el-descriptions-item label="生产总需求">
+        <el-descriptions-item label="生产所需">
           {{ displayQty(activePart.order_required_qty) }} {{ activePart.unit }}
         </el-descriptions-item>
         <el-descriptions-item label="当前缺口">
@@ -283,10 +298,46 @@ useLiveRefresh(() => load(true))
 </template>
 
 <style scoped>
+.inventory-card-head {
+  align-items: center;
+}
+
+.inventory-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-left: auto;
+}
+
+.inventory-count {
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.inventory-kind-switch {
+  width: 128px;
+  min-width: 128px;
+  max-width: 128px;
+  margin: 0;
+  align-self: center;
+  flex: none;
+}
+
 .column-help {
   margin-left: 5px;
   color: var(--el-text-color-secondary);
   vertical-align: -2px;
   cursor: help;
+}
+
+@media (max-width: 640px) {
+  .inventory-head-actions {
+    gap: 8px;
+  }
+
+  .inventory-count {
+    display: none;
+  }
 }
 </style>

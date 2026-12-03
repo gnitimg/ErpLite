@@ -47,7 +47,7 @@ export const constantRoutes: RouteRecordRaw[] = [
     }
   },
   {
-    path: "/settings",
+    path: "/appearance",
     component: Layouts,
     meta: { hidden: true },
     children: [
@@ -69,7 +69,7 @@ export const constantRoutes: RouteRecordRaw[] = [
         component: () => import("@/pages/erp/dashboard.vue"),
         name: "Dashboard",
         meta: {
-          title: "工作台",
+          title: "总览",
           svgIcon: "dashboard",
           affix: true
         }
@@ -79,29 +79,34 @@ export const constantRoutes: RouteRecordRaw[] = [
   {
     path: "/master-data",
     component: Layouts,
-    redirect: "/master-data/parts",
+    redirect: { path: "/lite-settings/items", query: { scope: "PART" } },
     name: "MasterData",
     meta: {
       title: "物料目录",
       elIcon: "Collection",
-      alwaysShow: true
+      alwaysShow: true,
+      hidden: true
     },
     children: [
       {
         path: "parts",
-        component: () => import("@/pages/erp/parts.vue"),
-        name: "Parts",
-        meta: { title: "零件目录", elIcon: "Cpu", keepAlive: true }
+        redirect: to => ({
+          path: "/lite-settings/items",
+          query: { ...to.query, scope: "PART" }
+        }),
+        meta: { hidden: true }
       },
       {
         path: "products",
-        component: () => import("@/pages/erp/products.vue"),
-        name: "Products",
-        meta: { title: "产品目录", elIcon: "Box", keepAlive: true }
+        redirect: to => ({
+          path: "/lite-settings/items",
+          query: { ...to.query, scope: "PRODUCT" }
+        }),
+        meta: { hidden: true }
       },
       {
         path: "production-resources",
-        redirect: "/master-data/products",
+        redirect: { path: "/lite-settings/items", query: { scope: "PRODUCT" } },
         meta: { hidden: true }
       },
       {
@@ -116,7 +121,7 @@ export const constantRoutes: RouteRecordRaw[] = [
     component: Layouts,
     redirect: "/warehouse/parts-inventory",
     name: "Warehouse",
-    meta: { title: "库存管理", elIcon: "House", alwaysShow: true },
+    meta: { title: "库存管理", elIcon: "House", alwaysShow: true, hidden: true },
     children: [
       {
         path: "parts-inventory",
@@ -135,6 +140,12 @@ export const constantRoutes: RouteRecordRaw[] = [
         component: () => import("@/pages/erp/samples.vue"),
         name: "Samples",
         meta: { title: "样品库存", elIcon: "Present", keepAlive: true }
+      },
+      {
+        path: "reconciliation",
+        component: () => import("@/pages/erp/stock-reconciliation.vue"),
+        name: "StockReconciliation",
+        meta: { title: "库存盘点与对账", elIcon: "Histogram", keepAlive: true }
       },
       {
         path: "inventory",
@@ -166,7 +177,8 @@ export const constantRoutes: RouteRecordRaw[] = [
     meta: {
       title: "业务处理",
       elIcon: "Tickets",
-      alwaysShow: true
+      alwaysShow: true,
+      hidden: true
     },
     children: [
       {
@@ -204,6 +216,18 @@ export const constantRoutes: RouteRecordRaw[] = [
         component: () => import("@/pages/erp/stock-document.vue"),
         name: "StockOperations",
         meta: { title: "出入库作业", elIcon: "Sort", keepAlive: true }
+      },
+      {
+        path: "purchase-arrival",
+        component: () => import("@/pages/erp/purchase-arrival.vue"),
+        name: "PurchaseArrival",
+        meta: { title: "采购到货", elIcon: "Goods", keepAlive: true }
+      },
+      {
+        path: "finance",
+        component: () => import("@/pages/erp/finance.vue"),
+        name: "Finance",
+        meta: { title: "财务管理", elIcon: "Money", keepAlive: true }
       }
     ]
   },
@@ -215,7 +239,8 @@ export const constantRoutes: RouteRecordRaw[] = [
     meta: {
       title: "单据 / 日志",
       elIcon: "Document",
-      alwaysShow: true
+      alwaysShow: true,
+      hidden: true
     },
     children: [
       {
@@ -252,7 +277,8 @@ export const constantRoutes: RouteRecordRaw[] = [
     meta: {
       title: "系统管理",
       elIcon: "Setting",
-      alwaysShow: true
+      alwaysShow: true,
+      hidden: true
     },
     children: [
       {
@@ -272,6 +298,293 @@ export const constantRoutes: RouteRecordRaw[] = [
         component: () => import("@/pages/erp/backups.vue"),
         name: "Backups",
         meta: { title: "数据备份", elIcon: "RefreshLeft" }
+      },
+      {
+        path: "users",
+        component: () => import("@/pages/erp/users.vue"),
+        name: "Users",
+        meta: { title: "用户管理", elIcon: "User", keepAlive: true }
+      },
+      {
+        path: "calendar",
+        component: () => import("@/pages/erp/production-calendar.vue"),
+        name: "ProductionCalendar",
+        meta: { title: "生产日历", elIcon: "Calendar", keepAlive: true }
+      }
+    ]
+  },
+  {
+    path: "/lite-orders",
+    component: Layouts,
+    redirect: "/lite-orders/list",
+    name: "LiteOrdersRoot",
+    meta: { title: "销售", elIcon: "Tickets", alwaysShow: true },
+    children: [
+      {
+        path: "list",
+        component: () => import("@/pages/erp/orders.vue"),
+        name: "LiteOrders",
+        meta: { title: "客户订单", keepAlive: true }
+      },
+      {
+        path: "documents",
+        component: () => import("@/pages/erp/documents.vue"),
+        name: "LiteSalesDocuments",
+        meta: { title: "销售出库与退货", documentContext: "sales", documentDirection: "outbound", keepAlive: true }
+      },
+      {
+        path: "finance",
+        component: () => import("@/pages/erp/finance.vue"),
+        name: "LiteFinance",
+        meta: { title: "应收与收款", keepAlive: true }
+      }
+    ]
+  },
+  {
+    path: "/lite-production",
+    component: Layouts,
+    redirect: "/lite-production/schedule",
+    name: "LiteProductionRoot",
+    meta: { title: "生产", elIcon: "Calendar", alwaysShow: true },
+    children: [
+      {
+        path: "schedule",
+        component: () => import("@/pages/erp/scheduling.vue"),
+        name: "LiteScheduling",
+        meta: { title: "排产看板", keepAlive: true }
+      },
+      {
+        path: "completion",
+        component: () => import("@/pages/erp/production.vue"),
+        name: "LiteProductionCompletion",
+        meta: { title: "完工登记", keepAlive: true }
+      },
+      {
+        path: "external-processing",
+        component: () => import("@/pages/erp/external-processing.vue"),
+        name: "LiteExternalProcessing",
+        meta: { title: "外协加工", keepAlive: true }
+      }
+    ]
+  },
+  {
+    path: "/lite-inventory",
+    component: Layouts,
+    redirect: "/lite-inventory/overview",
+    name: "LiteInventoryRoot",
+    meta: { title: "库存", elIcon: "House", alwaysShow: true },
+    children: [
+      {
+        path: "overview",
+        component: () => import("@/pages/erp/inventory.vue"),
+        name: "LiteInventoryOverview",
+        meta: { title: "库存总览", inventoryKind: "ALL", keepAlive: true }
+      },
+      {
+        path: "operations",
+        redirect: to => ({ path: "/lite-stock-documents/list", query: to.query }),
+        meta: { hidden: true }
+      },
+      {
+        path: "samples",
+        component: () => import("@/pages/erp/samples.vue"),
+        name: "LiteSamples",
+        meta: { title: "样品库存", keepAlive: true }
+      },
+      {
+        path: "stocktake",
+        component: () => import("@/pages/erp/stock-reconciliation.vue"),
+        name: "LiteStocktake",
+        meta: { title: "盘点与对账", keepAlive: true }
+      },
+      {
+        path: "history",
+        redirect: "/lite-stock-documents/history",
+        meta: { hidden: true }
+      },
+      {
+        path: "materials",
+        redirect: { path: "/lite-inventory/overview", query: { tab: "materials" } },
+        meta: { hidden: true }
+      },
+      {
+        path: "products",
+        redirect: { path: "/lite-inventory/overview", query: { tab: "products" } },
+        meta: { hidden: true }
+      },
+      {
+        path: "reconciliation",
+        redirect: "/lite-inventory/stocktake",
+        meta: { hidden: true }
+      },
+      {
+        path: "documents",
+        redirect: { path: "/lite-stock-documents/list", query: { direction: "inbound" } },
+        meta: { hidden: true }
+      },
+      {
+        path: "movements",
+        redirect: "/lite-stock-documents/history",
+        meta: { hidden: true }
+      }
+    ]
+  },
+  {
+    path: "/lite-stock-documents",
+    component: Layouts,
+    redirect: "/lite-stock-documents/list",
+    name: "LiteStockDocumentsRoot",
+    meta: { title: "出入库", elIcon: "Sort", alwaysShow: true },
+    children: [
+      {
+        path: "list",
+        component: () => import("@/pages/erp/documents.vue"),
+        name: "LiteStockDocuments",
+        meta: {
+          title: "库存单据",
+          documentContext: "inventory",
+          documentDirection: "both",
+          keepAlive: true
+        }
+      },
+      {
+        path: "history",
+        component: () => import("@/pages/erp/inventory-history.vue"),
+        name: "LiteInventoryHistory",
+        meta: { title: "库存流水", stockView: "history", keepAlive: true }
+      }
+    ]
+  },
+  {
+    path: "/lite-purchase",
+    component: Layouts,
+    redirect: "/lite-purchase/requirements",
+    name: "LitePurchaseRoot",
+    meta: { title: "采购", elIcon: "ShoppingCart", alwaysShow: true },
+    children: [
+      {
+        path: "requirements",
+        component: () => import("@/pages/erp/purchase.vue"),
+        name: "LitePurchaseRequirements",
+        meta: { title: "采购需求", keepAlive: true }
+      },
+      {
+        path: "arrivals",
+        component: () => import("@/pages/erp/purchase-arrival.vue"),
+        name: "LitePurchaseArrival",
+        meta: { title: "到货登记", keepAlive: true }
+      }
+    ]
+  },
+  {
+    path: "/lite-finance",
+    component: Layouts,
+    redirect: to => ({ path: "/lite-orders/finance", query: to.query }),
+    name: "LiteFinanceLegacyRoot",
+    meta: { hidden: true },
+    children: [
+      {
+        path: "receivables",
+        redirect: to => ({ path: "/lite-orders/finance", query: to.query }),
+        meta: { hidden: true }
+      }
+    ]
+  },
+  {
+    path: "/lite-catalog",
+    component: Layouts,
+    redirect: to => ({ path: "/lite-settings/items", query: to.query }),
+    name: "LiteCatalogLegacyRoot",
+    meta: { hidden: true },
+    children: [
+      {
+        path: "items",
+        redirect: to => ({ path: "/lite-settings/items", query: to.query }),
+        meta: { hidden: true }
+      },
+      {
+        path: "products",
+        redirect: to => ({
+          path: "/lite-settings/items",
+          query: { ...to.query, scope: "PRODUCT" }
+        }),
+        meta: { hidden: true }
+      },
+      {
+        path: "materials",
+        redirect: to => ({
+          path: "/lite-settings/items",
+          query: { ...to.query, scope: "PART" }
+        }),
+        meta: { hidden: true }
+      }
+    ]
+  },
+  {
+    path: "/lite-settings",
+    component: Layouts,
+    redirect: "/lite-settings/items",
+    name: "LiteSettingsRoot",
+    meta: { title: "资料与设置", elIcon: "Setting", alwaysShow: true },
+    children: [
+      {
+        path: "items",
+        component: () => import("@/pages/erp/products.vue"),
+        name: "LiteCatalogItems",
+        meta: { title: "物料资料", keepAlive: true }
+      },
+      {
+        path: "workflow",
+        component: () => import("@/pages/erp/workflow-settings.vue"),
+        name: "LiteWorkflowSettings",
+        meta: { title: "业务规则", keepAlive: true }
+      },
+      {
+        path: "production",
+        component: () => import("@/pages/erp/production-parameters.vue"),
+        name: "LiteProductionParameters",
+        meta: { title: "生产参数", keepAlive: true }
+      },
+      {
+        path: "system",
+        component: () => import("@/pages/erp/system-management.vue"),
+        name: "LiteSystemManagement",
+        meta: { title: "系统维护", keepAlive: true }
+      },
+      {
+        path: "products",
+        redirect: { path: "/lite-settings/items", query: { scope: "PRODUCT" } },
+        meta: { hidden: true }
+      },
+      {
+        path: "materials",
+        redirect: { path: "/lite-settings/items", query: { scope: "PART" } },
+        meta: { hidden: true }
+      },
+      {
+        path: "calendar",
+        redirect: { path: "/lite-settings/production", query: { tab: "calendar" } },
+        meta: { hidden: true }
+      },
+      {
+        path: "print",
+        redirect: { path: "/lite-settings/system", query: { tab: "print" } },
+        meta: { hidden: true }
+      },
+      {
+        path: "backups",
+        redirect: { path: "/lite-settings/system", query: { tab: "backups" } },
+        meta: { hidden: true }
+      },
+      {
+        path: "users",
+        redirect: { path: "/lite-settings/system", query: { tab: "users" } },
+        meta: { hidden: true }
+      },
+      {
+        path: "logs",
+        redirect: { path: "/lite-settings/system", query: { tab: "logs" } },
+        meta: { hidden: true }
       }
     ]
   }

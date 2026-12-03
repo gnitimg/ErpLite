@@ -53,6 +53,7 @@ class ProductPayload(BaseModel):
     daily_capacity: int = Field(default=0, ge=0)
     requires_external_processing: bool = False
     external_process_name: str = Field(default="", max_length=120)
+    default_external_lead_days: int = Field(default=0, ge=0)
     components: list[BomLinePayload] = Field(default_factory=list)
 
     @field_validator("sku", "name")
@@ -85,7 +86,7 @@ class StockPayload(BaseModel):
     quantity: float = Field(gt=0)
     unit_cost: float = Field(default=0, ge=0)
     notes: str = Field(default="", max_length=500)
-    consume_bom: bool = True
+    consume_bom: bool = False
     production_run_id: int | None = None
 
 
@@ -160,6 +161,7 @@ class OrderPayload(BaseModel):
 class ProductionSettingsPayload(BaseModel):
     line_count: int = Field(default=1, ge=1, le=100)
     schedule_auto_snap: bool = True
+    working_weekdays: str = Field(default="1,2,3,4,5", max_length=20)
 
 
 class PrintSettingsPayload(BaseModel):
@@ -174,10 +176,46 @@ class PrintSettingsPayload(BaseModel):
     ] = "A4_LANDSCAPE"
     width_mm: float = Field(default=297, ge=50, le=500)
     height_mm: float = Field(default=210, ge=50, le=500)
+    header_mode: Literal["none", "name", "logo", "both"] = "none"
+    company_name: str = Field(default="", max_length=100)
+    # Logo 以 data URL 形式存储（前端已限制原始图片体积）。
+    logo: str = Field(default="", max_length=800_000)
+
+
+DocumentType = Literal[
+    "SO", "ST", "PR", "EP", "RT", "AR", "PAY", "CR"
+]
+
+
+class DocumentNumberRulePayload(BaseModel):
+    document_type: DocumentType
+    prefix: str = Field(min_length=0, max_length=12, pattern=r"^[A-Za-z0-9-]*$")
+    next_number: int = Field(default=1, ge=0, le=9999999999)
+    digits: int = Field(default=6, ge=3, le=10)
+
+    @field_validator("prefix")
+    @classmethod
+    def normalize_prefix(cls, value: str):
+        return value.strip().upper()
+
+
+class DocumentNumberSettingsPayload(BaseModel):
+    rules: list[DocumentNumberRulePayload] = Field(min_length=8, max_length=8)
+
+    @field_validator("rules")
+    @classmethod
+    def unique_document_types(cls, value: list[DocumentNumberRulePayload]):
+        document_types = [rule.document_type for rule in value]
+        if len(set(document_types)) != len(document_types):
+            raise ValueError("单号类型不能重复")
+        return value
 
 
 class ProductionRunStatusPayload(BaseModel):
-    status: Literal["RUNNING", "CANCELLED"]
+    status: Literal["RUNNING", "CANCELLED", "TERMINATED"]
+    qualified_quantity: int | None = Field(default=None, ge=0)
+    scrap_quantity: int = Field(default=0, ge=0)
+    termination_reason: str = Field(default="", max_length=500)
 
 
 class ManualProductionRunPayload(BaseModel):
@@ -189,7 +227,8 @@ class ManualProductionRunPayload(BaseModel):
 
 
 class ProductionCompletionPayload(BaseModel):
-    actual_quantity: int = Field(gt=0)
+    qualified_quantity: int = Field(gt=0)
+    scrap_quantity: int = Field(default=0, ge=0)
     completion_date: date = Field(default_factory=date.today)
     notes: str = Field(default="", max_length=500)
 
@@ -226,6 +265,7 @@ class OrderReturnLinePayload(BaseModel):
 
 class OrderReturnPayload(BaseModel):
     items: list[OrderReturnLinePayload] = Field(min_length=1)
+    resolution: Literal["REFUND", "REPLACE"] = "REFUND"
     occurred_date: date = Field(default_factory=date.today)
     notes: str = Field(default="", max_length=500)
 
@@ -243,6 +283,9 @@ class ExternalProcessingSendPayload(BaseModel):
     quantity: int = Field(gt=0)
     supplier: str = Field(default="", max_length=120)
     occurred_date: date = Field(default_factory=date.today)
+    lead_days: int = Field(default=0, ge=0)
+    expected_return_at: datetime | None = None
+    processing_cost: float = Field(default=0, ge=0)
     notes: str = Field(default="", max_length=500)
 
 
@@ -255,3 +298,116 @@ class ExternalProcessingReturnPayload(BaseModel):
 class ProductionRunSchedulePayload(BaseModel):
     line_slot: int = Field(ge=1, le=100)
     planned_start_at: datetime
+
+
+class OrderCancelPayload(BaseModel):
+    disposition: Literal["cancel_runs", "convert_to_replenishment", "keep_runs"] | None = None
+
+
+class PurchaseCommitmentPayload(BaseModel):
+    part_id: int
+    quantity: float = Field(gt=0)
+    expected_arrival_date: date
+    supplier_text: str = Field(default="", max_length=120)
+    notes: str = Field(default="", max_length=500)
+
+
+class PurchaseCommitmentStatusPayload(BaseModel):
+    status: Literal["PLANNED", "ARRIVED", "CANCELLED"]
+
+
+class CalendarExceptionPayload(BaseModel):
+    exception_date: date
+    is_working_day: bool = False
+    note: str = Field(default="", max_length=200)
+
+
+class PaymentPayload(BaseModel):
+    customer_name: str = Field(min_length=1, max_length=120)
+    amount: float = Field(gt=0)
+    payment_date: date = Field(default_factory=date.today)
+    method: Literal["CASH", "TRANSFER", "OTHER"] = "TRANSFER"
+    notes: str = Field(default="", max_length=500)
+
+
+class PaymentAllocationPayload(BaseModel):
+    receivable_id: int
+    amount: float = Field(gt=0)
+
+
+class CreditSettlementPayload(BaseModel):
+    settled_amount: float = Field(gt=0)
+    notes: str = Field(default="", max_length=500)
+
+
+class UserPayload(BaseModel):
+    username: str = Field(min_length=1, max_length=60)
+    password: str = Field(min_length=1, max_length=120)
+    display_name: str = Field(default="", max_length=120)
+    role: Literal["ADMIN", "OPERATOR", "VIEWER"] = "OPERATOR"
+
+    @field_validator("username")
+    @classmethod
+    def strip_username(cls, value: str):
+        value = value.strip()
+        if not value:
+            raise ValueError("用户名不能为空")
+        return value
+
+
+class UserUpdatePayload(BaseModel):
+    display_name: str = Field(default="", max_length=120)
+    role: Literal["ADMIN", "OPERATOR", "VIEWER"] = "OPERATOR"
+    active: bool = True
+    password: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class ChangePasswordPayload(BaseModel):
+    old_password: str = Field(min_length=1, max_length=120)
+    new_password: str = Field(min_length=8, max_length=120)
+
+
+class NavigationSettingsPayload(BaseModel):
+    root_order: list[str] = Field(default_factory=list, max_length=30)
+    hidden_roots: list[str] = Field(default_factory=list, max_length=30)
+    child_order: dict[str, list[str]] = Field(default_factory=dict)
+
+    @field_validator("root_order", "hidden_roots")
+    @classmethod
+    def validate_route_paths(cls, value: list[str]):
+        cleaned = [path.strip()[:120] for path in value if path.strip().startswith("/")]
+        return list(dict.fromkeys(cleaned))
+
+    @field_validator("child_order")
+    @classmethod
+    def validate_child_order(cls, value: dict[str, list[str]]):
+        if len(value) > 30:
+            raise ValueError("导航分组过多")
+        return {
+            key.strip()[:120]: list(dict.fromkeys(path.strip()[:120] for path in paths))[:30]
+            for key, paths in value.items()
+            if key.strip().startswith("/")
+        }
+
+
+class StocktakeLinePayload(BaseModel):
+    item_id: int
+    physical_count: float = Field(ge=0)
+
+
+class StocktakePayload(BaseModel):
+    items: list[StocktakeLinePayload] = Field(min_length=1)
+    notes: str = Field(default="", max_length=500)
+
+    @field_validator("items")
+    @classmethod
+    def unique_stocktake_items(cls, value: list[StocktakeLinePayload]):
+        ids = [line.item_id for line in value]
+        if len(ids) != len(set(ids)):
+            raise ValueError("盘点中不能重复选择同一物料")
+        return value
+
+
+# 旧接口和已有集成继续可用；新代码应使用 Stocktake* 命名。
+StockReconciliationLinePayload = StocktakeLinePayload
+StockReconciliationPayload = StocktakePayload
