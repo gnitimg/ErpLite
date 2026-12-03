@@ -3,19 +3,24 @@ import { ElMessage, ElMessageBox } from "element-plus"
 import { computed, onMounted, reactive, ref } from "vue"
 import { useRouter } from "vue-router"
 import { api, ApiError, formatDate, money, productQty, qty, statusMap, useLiveRefresh } from "./api"
+import DraftUndoBar, { type DraftRecord } from "./components/DraftUndoBar.vue"
 import ListToolbar from "./components/ListToolbar.vue"
 import QuantityInput from "./components/QuantityInput.vue"
 
 const router = useRouter()
+const draftBar = ref<InstanceType<typeof DraftUndoBar> | null>(null)
 const loading = ref(false)
 const saving = ref(false)
 const drawer = ref(false)
+const editingOrderId = ref<number | null>(null)
 const filterDrawer = ref(false)
 const workflowDrawer = ref(false)
 const workflowLoading = ref(false)
 const workflow = ref<any>(null)
 const returnHistory = ref<any[]>([])
 const returnSaving = ref(false)
+const editingReturnDraftId = ref<number | null>(null)
+const revertingDraft = ref(false)
 type CancelDisposition = "cancel_runs" | "convert_to_replenishment" | "keep_runs"
 interface CancelRun { id: number, run_no: string, planned_quantity: number }
 interface CancelConflict {
@@ -100,9 +105,40 @@ function resetFilters() {
   filters.dateRange = []
   applyFilters()
 }
+function canCancelOrder(order: any): boolean {
+  if (!order) return false
+  if (!["DRAFT", "CONFIRMED", "WAITING_MATERIALS", "READY_TO_SHIP"].includes(order.status)) return false
+  const items = Array.isArray(order.items) ? order.items : []
+  return items.every((line: any) => Number(line.shipped_quantity || 0) === 0 && Number(line.replacement_shipped_quantity || 0) === 0)
+}
+function canRevertToDraft(order: any): boolean {
+  if (!order) return false
+  if (!["CONFIRMED", "WAITING_MATERIALS", "READY_TO_SHIP"].includes(order.status)) return false
+  const items = Array.isArray(order.items) ? order.items : []
+  return items.every((line: any) => Number(line.shipped_quantity || 0) === 0 && Number(line.replacement_shipped_quantity || 0) === 0)
+}
 function openCreate() {
+  editingOrderId.value = null
   Object.assign(form, emptyOrderForm())
   form.items.push({ product_id: undefined, quantity: 1, reference_price: 0, unit_price: 0 })
+  drawer.value = true
+}
+function openEditOrder(row: any) {
+  editingOrderId.value = row.id
+  Object.assign(form, {
+    customer_name: row.customer_name || "",
+    customer_phone: row.customer_phone || "",
+    customer_address: row.customer_address || "",
+    order_date: row.order_date || today(),
+    required_date: row.required_date || row.order_date || today(),
+    notes: row.notes || "",
+    items: (row.items || []).map((line: any) => ({
+      product_id: line.product_id,
+      quantity: Number(line.quantity || 1),
+      reference_price: Number(line.reference_price || 0),
+      unit_price: Number(line.unit_price || 0)
+    }))
+  })
   drawer.value = true
 }
 function addLine() {
@@ -120,23 +156,59 @@ async function save() {
   if (!form.customer_name.trim()) return ElMessage.warning("请输入客户名称")
   if (!form.required_date || form.required_date < form.order_date) return ElMessage.warning("请选择不早于订单日期的要求交期")
   if (!form.items.length || form.items.some(line => !line.product_id || line.quantity <= 0)) return ElMessage.warning("请完整填写产品明细")
+  if (saving.value) return
   saving.value = true
   try {
-    await api("/api/orders", { method: "POST", body: JSON.stringify(form) })
-    ElMessage.success("客单已创建")
+    const editedId = editingOrderId.value
+    if (editedId) {
+      await api(`/api/orders/${editedId}`, { method: "PUT", body: JSON.stringify(form) })
+      ElMessage.success("客单草稿已更新")
+    } else {
+      await api("/api/orders", { method: "POST", body: JSON.stringify(form) })
+      ElMessage.success("客单已创建")
+    }
+    editingOrderId.value = null
     drawer.value = false
     await load()
+    if (editedId && workflowDrawer.value && activeOrder.value?.id === editedId) {
+      const refreshed = rows.value.find(r => r.id === editedId)
+      if (refreshed) await refreshWorkflow(refreshed, true)
+    }
   } catch (error: any) {
     ElMessage.error(error.message)
   } finally {
     saving.value = false
   }
 }
-async function openWorkflow(row: any) {
+function mapReturnItems(row: any, existingItems: any[] = [], preserveInput = false) {
+  const existingMap = new Map(existingItems.map(item => [Number(item.order_item_id), item]))
+  return (row.items || []).map((line: any) => {
+    const prev = preserveInput ? existingMap.get(Number(line.id)) : undefined
+    const returnable = Number(line.returnable_quantity || 0)
+    return {
+      order_item_id: line.id,
+      product_name: line.product_name,
+      product_sku: line.product_sku,
+      unit: products.value.find(product => product.id === line.product_id)?.unit || "件",
+      shipped_quantity: Number(line.shipped_quantity || 0),
+      replacement_shipped_quantity: Number(line.replacement_shipped_quantity || 0),
+      replacement_pending_quantity: Number(line.replacement_pending_quantity || 0),
+      returned_quantity: Number(line.returned_quantity || 0),
+      returnable_quantity: returnable,
+      quantity: prev ? Math.min(Number(prev.quantity || 0), returnable) : 0,
+      restock: prev ? Boolean(prev.restock) : true
+    }
+  })
+}
+async function loadWorkflow(row: any, options: { silent?: boolean, preserveState?: boolean } = {}) {
+  const { silent = false, preserveState = false } = options
   activeOrder.value = row
-  activeDetailTab.value = "overview"
+  if (!preserveState) {
+    activeDetailTab.value = "overview"
+    editingReturnDraftId.value = null
+  }
   workflowDrawer.value = true
-  workflowLoading.value = true
+  if (!silent) workflowLoading.value = true
   try {
     const [availability, history] = await Promise.all([
       api(`/api/orders/${row.id}/availability`),
@@ -144,27 +216,27 @@ async function openWorkflow(row: any) {
     ])
     workflow.value = availability
     returnHistory.value = history
-    returnForm.occurred_date = today()
-    returnForm.notes = ""
-    returnForm.resolution = "REFUND"
-    returnForm.items = row.items.map((line: any) => ({
-      order_item_id: line.id,
-      product_name: line.product_name,
-      product_sku: line.product_sku,
-      unit: products.value.find(product => product.id === line.product_id)?.unit || "件",
-      shipped_quantity: Number(line.shipped_quantity || 0),
-      returned_quantity: Number(line.returned_quantity || 0),
-      returnable_quantity: Number(line.returnable_quantity || 0),
-      quantity: 0,
-      restock: true
-    }))
+    if (!preserveState) {
+      returnForm.occurred_date = today()
+      returnForm.notes = ""
+      returnForm.resolution = "REFUND"
+      returnForm.items = mapReturnItems(row)
+    } else {
+      returnForm.items = mapReturnItems(row, returnForm.items, true)
+    }
   } catch (error: any) {
-    ElMessage.error(error.message)
+    if (!silent) ElMessage.error(error.message)
   } finally {
-    workflowLoading.value = false
+    if (!silent) workflowLoading.value = false
   }
 }
-async function submitReturn() {
+async function openWorkflow(row: any) {
+  await loadWorkflow(row, { silent: false, preserveState: false })
+}
+async function refreshWorkflow(row: any, silent = true) {
+  await loadWorkflow(row, { silent, preserveState: true })
+}
+function buildReturnDraftData() {
   const items = returnForm.items
     .filter(line => Number(line.quantity) > 0)
     .map(line => ({
@@ -172,17 +244,70 @@ async function submitReturn() {
       quantity: Number(line.quantity),
       restock: Boolean(line.restock)
     }))
+  const totalReturnQty = items.reduce((sum, item) => sum + item.quantity, 0)
+  const payload = {
+    order_id: activeOrder.value.id,
+    items,
+    occurred_date: returnForm.occurred_date,
+    resolution: returnForm.resolution,
+    notes: returnForm.notes
+  }
+  const title = `客单退货：${activeOrder.value.order_no}（${totalReturnQty} 件）`
+  return { items, payload, title }
+}
+async function saveReturnDraft() {
+  if (!activeOrder.value || returnSaving.value) return
+  const { items, payload, title } = buildReturnDraftData()
   if (!items.length) return ElMessage.warning("请填写至少一项退货数量")
   returnSaving.value = true
   try {
-    await api(`/api/orders/${activeOrder.value.id}/returns`, {
-      method: "POST",
-      body: JSON.stringify({ items, occurred_date: returnForm.occurred_date, resolution: returnForm.resolution, notes: returnForm.notes })
-    })
+    if (editingReturnDraftId.value) {
+      await api(`/api/drafts/${editingReturnDraftId.value}`, {
+        method: "PUT",
+        body: JSON.stringify({ title, payload })
+      })
+      ElMessage.success("退货草稿已更新")
+    } else {
+      await api("/api/drafts", {
+        method: "POST",
+        body: JSON.stringify({ entry_type: "ORDER_RETURN", title, payload })
+      })
+      ElMessage.success("退货已存为草稿")
+    }
+    editingReturnDraftId.value = null
+    returnForm.notes = ""
+    returnForm.items = mapReturnItems(activeOrder.value)
+    await draftBar.value?.reload()
+  } catch (error: any) {
+    ElMessage.error(error.message)
+  } finally {
+    returnSaving.value = false
+  }
+}
+async function submitReturn() {
+  if (!activeOrder.value || returnSaving.value) return
+  const { items, payload, title } = buildReturnDraftData()
+  if (!items.length) return ElMessage.warning("请填写至少一项退货数量")
+  returnSaving.value = true
+  try {
+    if (editingReturnDraftId.value) {
+      await api(`/api/drafts/${editingReturnDraftId.value}`, {
+        method: "PUT",
+        body: JSON.stringify({ title, payload })
+      })
+      await api(`/api/drafts/${editingReturnDraftId.value}/submit`, { method: "POST" })
+      editingReturnDraftId.value = null
+    } else {
+      await api(`/api/orders/${activeOrder.value.id}/returns`, {
+        method: "POST",
+        body: JSON.stringify({ items, occurred_date: returnForm.occurred_date, resolution: returnForm.resolution, notes: returnForm.notes })
+      })
+    }
     ElMessage.success(returnForm.resolution === "REFUND" ? "退款退货已登记" : "换货退货已登记")
     await load(true)
+    await draftBar.value?.reload()
     const refreshed = rows.value.find(row => row.id === activeOrder.value.id)
-    if (refreshed) await openWorkflow(refreshed)
+    if (refreshed) await loadWorkflow(refreshed, { silent: true, preserveState: false })
     activeDetailTab.value = "returns"
   } catch (error: any) {
     ElMessage.error(error.message)
@@ -217,7 +342,8 @@ function openCancelConflict(row: any, detail: CancelConflict) {
 async function refreshOrderAfterAction(row: any) {
   await load()
   if (workflowDrawer.value && activeOrder.value?.id === row.id) {
-    await openWorkflow(rows.value.find(x => x.id === row.id) || row)
+    const refreshed = rows.value.find(x => x.id === row.id) || row
+    await refreshWorkflow(refreshed, true)
   }
 }
 
@@ -252,6 +378,7 @@ async function action(row: any, type: "confirm" | "ship-all" | "cancel") {
     await api(`/api/orders/${row.id}/${type}`, { method: "POST" })
     ElMessage.success(`${labels[type]}成功`)
     await refreshOrderAfterAction(row)
+    await draftBar.value?.reload()
   } catch (error: any) {
     if (error === "cancel") return
     if (type === "cancel" && error instanceof ApiError && error.status === 409 && isCancelConflict(error.detail)) {
@@ -259,6 +386,75 @@ async function action(row: any, type: "confirm" | "ship-all" | "cancel") {
       return
     }
     ElMessage.error(error.message)
+  }
+}
+async function revertOrderToDraft(order: any) {
+  if (!order || revertingDraft.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确定将客单“${order.order_no}”撤回至草稿状态吗？预留库存与未开工生产计划将自动释放。`,
+      "撤回至草稿",
+      { type: "warning", confirmButtonText: "确认撤回", cancelButtonText: "取消" }
+    )
+  } catch {
+    return
+  }
+  revertingDraft.value = true
+  try {
+    await api(`/api/orders/${order.id}/revert-draft`, { method: "POST" })
+    ElMessage.success("客单已撤回至草稿状态，可继续编辑")
+    await refreshOrderAfterAction(order)
+    await draftBar.value?.reload()
+  } catch (error: any) {
+    ElMessage.error(error.message)
+    await refreshOrderAfterAction(order)
+  } finally {
+    revertingDraft.value = false
+  }
+}
+async function handleDraftSync() {
+  await load()
+  if (workflowDrawer.value && activeOrder.value) {
+    const refreshed = rows.value.find(r => r.id === activeOrder.value?.id)
+    if (refreshed) await refreshWorkflow(refreshed, true)
+  }
+}
+async function onEditDraft(draft: DraftRecord) {
+  const p = draft.payload || {}
+  const orderId = Number(p.order_id || draft.target_entity_id || 0)
+  if (!orderId) return
+  let order = rows.value.find(r => r.id === orderId)
+  if (!order) {
+    await load(true)
+    order = rows.value.find(r => r.id === orderId)
+  }
+  if (!order) {
+    ElMessage.warning("未找到对应客单，可能不在当前筛选范围内")
+    return
+  }
+  if (draft.entry_type === "SALES_ORDER_CONFIRM" || draft.entry_type === "ORDER_SHIP") {
+    await openWorkflow(order)
+    return
+  }
+  if (draft.entry_type === "ORDER_RETURN") {
+    await openWorkflow(order)
+    activeDetailTab.value = "returns"
+    editingReturnDraftId.value = draft.id
+    returnForm.occurred_date = String(p.occurred_date || today())
+    returnForm.resolution = String(p.resolution || "REFUND")
+    returnForm.notes = String(p.notes || "")
+    const itemMap = new Map(
+      (Array.isArray(p.items) ? p.items : []).map((x: any) => [Number(x.order_item_id), x])
+    )
+    returnForm.items.forEach((line: any) => {
+      const saved = itemMap.get(Number(line.order_item_id))
+      if (saved) {
+        line.quantity = Math.min(Number(saved.quantity || 0), Number(line.returnable_quantity || 0))
+        line.restock = saved.restock !== undefined ? Boolean(saved.restock) : true
+      } else {
+        line.quantity = 0
+      }
+    })
   }
 }
 function openStockDocument(row: any) {
@@ -275,7 +471,10 @@ function viewOutboundDocuments(row: any) {
 onMounted(load)
 useLiveRefresh(async () => {
   await load(true)
-  if (workflowDrawer.value && activeOrder.value) await openWorkflow(activeOrder.value)
+  if (workflowDrawer.value && activeOrder.value) {
+    const refreshed = rows.value.find(r => r.id === activeOrder.value?.id)
+    if (refreshed) await refreshWorkflow(refreshed, true)
+  }
 })
 </script>
 
@@ -294,6 +493,13 @@ useLiveRefresh(async () => {
         <el-icon><Plus /></el-icon>新建客单
       </el-button>
     </ListToolbar>
+    <DraftUndoBar
+      ref="draftBar"
+      :entry-types="['SALES_ORDER_CONFIRM', 'ORDER_SHIP', 'ORDER_RETURN']"
+      @undone="handleDraftSync"
+      @edit-draft="onEditDraft"
+      @submitted="handleDraftSync"
+    />
     <div class="content-card">
       <div class="card-head">
         <h3>客户订单</h3>
@@ -338,13 +544,24 @@ useLiveRefresh(async () => {
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" min-width="160" fixed="right">
+        <el-table-column label="操作" min-width="220" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openWorkflow(row)">
               详情
             </el-button>
+            <el-button v-if="row.status === 'DRAFT'" link type="primary" @click="openEditOrder(row)">
+              编辑
+            </el-button>
             <el-button v-if="row.status === 'DRAFT'" link @click="action(row, 'confirm')">
               确认
+            </el-button>
+            <el-button
+              v-if="canRevertToDraft(row)"
+              link
+              type="warning"
+              @click="revertOrderToDraft(row)"
+            >
+              撤回至草稿
             </el-button>
             <el-button
               v-if="['READY_TO_SHIP', 'PARTIALLY_SHIPPED'].includes(row.status)"
@@ -364,7 +581,7 @@ useLiveRefresh(async () => {
             </el-button>
             <span v-if="row.status === 'CANCELLED'" class="muted">已取消</span>
             <el-button
-              v-if="!['DRAFT', 'READY_TO_SHIP', 'PARTIALLY_SHIPPED', 'FULFILLED', 'CANCELLED'].includes(row.status)"
+              v-if="['CONFIRMED', 'WAITING_MATERIALS'].includes(row.status) && canCancelOrder(row)"
               link
               type="danger"
               @click="action(row, 'cancel')"
@@ -421,10 +638,26 @@ useLiveRefresh(async () => {
           <div v-if="activeOrder" class="order-workspace-actions">
             <el-button
               v-if="activeOrder.status === 'DRAFT'"
+              plain
+              @click="openEditOrder(activeOrder)"
+            >
+              编辑客单
+            </el-button>
+            <el-button
+              v-if="activeOrder.status === 'DRAFT'"
               type="primary"
               @click="action(activeOrder, 'confirm')"
             >
               确认并计算 ETA
+            </el-button>
+            <el-button
+              v-if="canRevertToDraft(activeOrder)"
+              plain
+              type="warning"
+              :loading="revertingDraft"
+              @click="revertOrderToDraft(activeOrder)"
+            >
+              撤回至草稿
             </el-button>
             <el-button
               v-if="['READY_TO_SHIP', 'PARTIALLY_SHIPPED'].includes(activeOrder.status)"
@@ -441,7 +674,7 @@ useLiveRefresh(async () => {
               查看出库单
             </el-button>
             <el-button
-              v-if="!['FULFILLED', 'CANCELLED'].includes(activeOrder.status)"
+              v-if="canCancelOrder(activeOrder)"
               plain
               type="danger"
               @click="action(activeOrder, 'cancel')"
@@ -489,6 +722,41 @@ useLiveRefresh(async () => {
                   {{ activeOrder.notes || '-' }}
                 </el-descriptions-item>
               </el-descriptions>
+              <div class="detail-section-head">
+                <strong>产品交付情况</strong>
+              </div>
+              <el-table :data="activeOrder.items" border>
+                <el-table-column label="产品" min-width="200">
+                  <template #default="{ row }">
+                    <div class="sku-cell">
+                      <strong>{{ row.product_name }}</strong><span>{{ row.product_sku }}</span>
+                    </div>
+                  </template>
+                </el-table-column>
+                <el-table-column label="订单数量" width="100" align="right">
+                  <template #default="{ row }">
+                    {{ productQty(row.quantity) }}
+                  </template>
+                </el-table-column>
+                <el-table-column label="累计出库" width="135" align="right">
+                  <template #default="{ row }">
+                    <div>{{ Number(row.shipped_quantity || 0) + Number(row.replacement_shipped_quantity || 0) }}</div>
+                    <div v-if="Number(row.replacement_pending_quantity || 0) > 0" class="muted" style="font-size: 12px">
+                      待补换货: {{ row.replacement_pending_quantity }}
+                    </div>
+                  </template>
+                </el-table-column>
+                <el-table-column label="已退" width="90" align="right">
+                  <template #default="{ row }">
+                    {{ productQty(row.returned_quantity || 0) }}
+                  </template>
+                </el-table-column>
+                <el-table-column label="剩余待发" width="100" align="right">
+                  <template #default="{ row }">
+                    {{ productQty(row.remaining_quantity || 0) }}
+                  </template>
+                </el-table-column>
+              </el-table>
               <div v-if="workflow" class="detail-section-head">
                 <strong>当前处理建议</strong>
               </div>
@@ -724,7 +992,14 @@ useLiveRefresh(async () => {
                     </div>
                   </template>
                 </el-table-column>
-                <el-table-column prop="shipped_quantity" label="累计出库" width="105" align="right" />
+                <el-table-column label="累计出库" width="130" align="right">
+                  <template #default="{ row }">
+                    <div>{{ Number(row.shipped_quantity || 0) + Number(row.replacement_shipped_quantity || 0) }}</div>
+                    <div v-if="Number(row.replacement_pending_quantity || 0) > 0" class="muted" style="font-size: 12px">
+                      待补换货: {{ row.replacement_pending_quantity }}
+                    </div>
+                  </template>
+                </el-table-column>
                 <el-table-column prop="returned_quantity" label="已退" width="90" align="right" />
                 <el-table-column prop="returnable_quantity" label="可退" width="90" align="right" />
                 <el-table-column label="本次退货" width="145">
@@ -741,15 +1016,20 @@ useLiveRefresh(async () => {
                 </el-table-column>
               </el-table>
               <div class="return-form-footer">
-                <el-select v-model="returnForm.resolution" style="width: 120px">
+                <el-select v-model="returnForm.resolution" style="width: 100%">
                   <el-option label="退款退货" value="REFUND" />
                   <el-option label="换货退货" value="REPLACE" />
                 </el-select>
-                <el-date-picker v-model="returnForm.occurred_date" type="date" value-format="YYYY-MM-DD" placeholder="退货日期" />
+                <el-date-picker v-model="returnForm.occurred_date" type="date" value-format="YYYY-MM-DD" placeholder="退货日期" style="width: 100%" />
                 <el-input v-model="returnForm.notes" placeholder="退货原因或备注" clearable />
-                <el-button type="primary" :loading="returnSaving" @click="submitReturn">
-                  登记退货
-                </el-button>
+                <div class="return-form-actions">
+                  <el-button :loading="returnSaving" @click="saveReturnDraft">
+                    存为草稿
+                  </el-button>
+                  <el-button type="primary" :loading="returnSaving" @click="submitReturn">
+                    登记退货
+                  </el-button>
+                </div>
               </div>
               <div class="detail-section-head">
                 <strong>退货记录</strong>
@@ -862,7 +1142,7 @@ useLiveRefresh(async () => {
       </template>
     </el-dialog>
 
-    <el-drawer v-model="drawer" title="新建客户订单" size="min(760px, 96vw)">
+    <el-drawer v-model="drawer" :title="editingOrderId ? '编辑草稿客单' : '新建客户订单'" size="min(760px, 96vw)">
       <el-form label-position="top">
         <div class="form-grid">
           <el-form-item label="客户名称" required>
@@ -943,7 +1223,7 @@ useLiveRefresh(async () => {
           <el-button @click="drawer = false">
             取消
           </el-button><el-button type="primary" :loading="saving" @click="save">
-            保存为草稿
+            {{ editingOrderId ? '保存修改' : '保存为草稿' }}
           </el-button>
         </div>
       </el-form>
@@ -1006,10 +1286,15 @@ useLiveRefresh(async () => {
 }
 .return-form-footer {
   display: grid;
-  grid-template-columns: 160px minmax(220px, 1fr) auto;
+  grid-template-columns: 150px 150px minmax(180px, 1fr) auto;
   gap: 12px;
   align-items: center;
   margin-top: 16px;
+}
+
+.return-form-actions {
+  display: flex;
+  gap: 8px;
 }
 
 @media (max-width: 760px) {

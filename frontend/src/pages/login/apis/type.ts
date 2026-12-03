@@ -19,17 +19,10 @@ export type AuthStatusResponseData = ApiResponseData<{
   registration_open: boolean
 }>
 
-export type CaptchaResponseData = ApiResponseData<{
-  captcha_token: string
-  question: string
-}>
-
 export interface RegisterRequestData {
   username: string
   password: string
   display_name?: string
-  captcha_token: string
-  captcha_answer: string
   website?: string
 }
 

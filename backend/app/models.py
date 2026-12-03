@@ -70,6 +70,9 @@ class SalesOrder(Base):
     eta_reliable: Mapped[bool] = mapped_column(Boolean, default=False)
     eta_note: Mapped[str] = mapped_column(String(500), default="")
     notes: Mapped[str] = mapped_column(Text, default="")
+    created_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    submitted_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
 
@@ -446,6 +449,7 @@ class ExternalProcessingBatch(Base):
     supplier: Mapped[str] = mapped_column(String(120), default="")
     quantity: Mapped[int] = mapped_column(Integer)
     returned_quantity: Mapped[int] = mapped_column(Integer, default=0)
+    scrap_quantity: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     status: Mapped[str] = mapped_column(String(20), default="SENT", index=True)
     outbound_transaction_id: Mapped[int] = mapped_column(
         ForeignKey("stock_transactions.id", ondelete="RESTRICT"), index=True
@@ -524,6 +528,9 @@ class PurchaseCommitment(Base):
     status: Mapped[str] = mapped_column(String(20), default="PLANNED", index=True)
     supplier_text: Mapped[str] = mapped_column(String(120), default="")
     notes: Mapped[str] = mapped_column(Text, default="")
+    related_transaction_id: Mapped[int | None] = mapped_column(
+        ForeignKey("stock_transactions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
 
@@ -674,6 +681,7 @@ class User(Base):
     # 首次登录强制改密标志：初始默认 admin 用弱口令 12345678 时为 True，
     # 改密成功后清除；登录时也会按明文密码强度动态复核。
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     navigation_config: Mapped[str] = mapped_column(String(4000), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
@@ -706,3 +714,39 @@ class BackupArchive(Base):
     size_bytes: Mapped[int] = mapped_column(Integer, default=0)
     payload: Mapped[bytes] = mapped_column(LargeBinary)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+
+
+class EntryDraft(Base):
+    """两层提交（草稿 -> 提交）与 5 分钟内本人撤回至草稿记录。"""
+
+    __tablename__ = "entry_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    entry_type: Mapped[str] = mapped_column(String(40), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="DRAFT", index=True)
+    title: Mapped[str] = mapped_column(String(255), default="")
+    payload_json: Mapped[str] = mapped_column(Text)
+    target_entity_type: Mapped[str] = mapped_column(String(40), default="")
+    target_entity_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    undo_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by_user_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    created_by_username: Mapped[str] = mapped_column(String(120), default="")
+    submitted_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+
+class SystemState(Base):
+    """不随备份回退的系统级状态（如数据纪元 data_epoch）。
+
+    该表刻意不进入 BACKUP_TABLES：管理员全局回退后纪元只增不减，
+    让仍持有回退前页面数据的客户端写请求被识别并拒绝。
+    """
+
+    __tablename__ = "system_state"
+
+    key: Mapped[str] = mapped_column(String(60), primary_key=True)
+    int_value: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)

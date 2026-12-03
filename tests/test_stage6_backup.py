@@ -302,3 +302,108 @@ def test_schema22_roundtrip_preserves_stage5_financial_and_shipment_data(tmp_pat
         assert restored_allocation.unit_price_snapshot == 80
         assert restored_credit.amount == 400
         assert restored_credit.order_return_id == restored_return.id
+
+
+def _make_api_test_env(monkeypatch, tmp_path, *, storage_mode: str = "file"):
+    monkeypatch.setattr(backup_module, "BACKUP_DIRECTORY", tmp_path)
+    if storage_mode == "db":
+        monkeypatch.setenv("ERP_BACKUP_STORAGE", "db")
+    else:
+        monkeypatch.delenv("ERP_BACKUP_STORAGE", raising=False)
+    monkeypatch.setenv("ERP_AUTO_BACKUP_ENABLED", "1")
+
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+
+    def override_get_db():
+        with factory() as session:
+            yield session
+
+    main_module.app.dependency_overrides[get_db] = override_get_db
+    monkeypatch.setattr(main_module, "SessionLocal", factory)
+    with factory() as db:
+        admin = User(
+            username="auto-admin",
+            password_hash=hash_password("Pass-123456"),
+            display_name="管理员",
+            role="ADMIN",
+        )
+        db.add(admin)
+        db.commit()
+        db.refresh(admin)
+        token = create_access_token(admin.id, admin.username, admin.role, admin.display_name)
+    return factory, token
+
+
+@pytest.mark.parametrize("storage_mode", ["file", "db"])
+def test_auto_backup_created_on_successful_write_only(tmp_path, monkeypatch, storage_mode):
+    factory, token = _make_api_test_env(monkeypatch, tmp_path, storage_mode=storage_mode)
+    headers = {"Authorization": f"Bearer {token}"}
+    test_client = TestClient(main_module.app)
+    try:
+        # 失败的写操作（422）、登录与手动备份接口不应产生 AUTO 备份
+        assert test_client.post("/api/parts", headers=headers, json={"sku": "", "name": "无效"}).status_code == 422
+        assert test_client.post(
+            "/api/v1/auth/login",
+            json={"username": "auto-admin", "password": "Pass-123456"},
+        ).status_code == 200
+        assert test_client.post("/api/backups", headers=headers).status_code == 201
+
+        # 成功的业务写操作应自动创建 AUTO 备份
+        created = test_client.post("/api/parts", headers=headers, json={"sku": "P-AUTO-1", "name": "自动备份零件"})
+        assert created.status_code == 201
+
+        with factory() as db:
+            archives = backup_module.list_backup_archives(db)
+        auto_archives = [item for item in archives if item["backup_type"] == "AUTO"]
+        manual_archives = [item for item in archives if item["backup_type"] == "MANUAL"]
+        assert len(auto_archives) == 1
+        assert len(manual_archives) == 1
+        assert auto_archives[0]["filename"].startswith("erp-auto-")
+        assert auto_archives[0]["source_backup"]
+
+        restore_target = (
+            auto_archives[0]["filename"]
+            if storage_mode == "db"
+            else tmp_path / auto_archives[0]["filename"]
+        )
+        with factory() as db:
+            restored = restore_backup_archive(db, restore_target)
+        assert restored["ok"] is True
+    finally:
+        main_module.app.dependency_overrides.pop(get_db, None)
+
+
+@pytest.mark.parametrize("storage_mode", ["file", "db"])
+def test_auto_backup_prunes_old_auto_only_and_keeps_manual(tmp_path, monkeypatch, storage_mode):
+    factory, token = _make_api_test_env(monkeypatch, tmp_path, storage_mode=storage_mode)
+    monkeypatch.setenv("ERP_AUTO_BACKUP_KEEP", "2")
+    headers = {"Authorization": f"Bearer {token}"}
+    test_client = TestClient(main_module.app)
+    try:
+        assert test_client.post("/api/backups", headers=headers).status_code == 201
+        with factory() as db:
+            manual_before = [item for item in backup_module.list_backup_archives(db) if item["backup_type"] == "MANUAL"]
+            assert len(manual_before) == 1
+            backup_module.create_backup_archive(db, "PRE_RESTORE", manual_before[0]["filename"])
+
+        for idx in range(4):
+            res = test_client.post(
+                "/api/parts",
+                headers=headers,
+                json={"sku": f"P-PRUNE-{idx}", "name": f"零件{idx}"},
+            )
+            assert res.status_code == 201
+
+        with factory() as db:
+            archives = backup_module.list_backup_archives(db)
+        assert len([item for item in archives if item["backup_type"] == "AUTO"]) == 2
+        assert len([item for item in archives if item["backup_type"] == "MANUAL"]) == 1
+        assert len([item for item in archives if item["backup_type"] == "PRE_RESTORE"]) == 1
+    finally:
+        main_module.app.dependency_overrides.pop(get_db, None)

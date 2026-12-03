@@ -3,6 +3,7 @@ import { ElMessage } from "element-plus"
 import { computed, onMounted, reactive, ref, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { api, money, productQty, stockQty, useLiveRefresh } from "./api"
+import DraftUndoBar, { type DraftRecord } from "./components/DraftUndoBar.vue"
 import ListToolbar from "./components/ListToolbar.vue"
 
 const loading = ref(false)
@@ -13,6 +14,8 @@ const filterDrawer = ref(false)
 const inboundDrawer = ref(false)
 const saving = ref(false)
 const activePart = ref<any>(null)
+const draftBar = ref<InstanceType<typeof DraftUndoBar> | null>(null)
+const editingDraftId = ref<number | null>(null)
 const keyword = ref("")
 const filters = reactive({ stockStatus: "" })
 const inboundForm = reactive({ quantity: 1, unit_cost: 0, notes: "" })
@@ -66,6 +69,7 @@ function selectKind(value: string | number) {
   router.replace({ query: { ...route.query, tab } })
 }
 function openInbound(row: any) {
+  editingDraftId.value = null
   activePart.value = row
   inboundForm.quantity = Number(row.shortage_qty) > 0
     ? Number(row.shortage_qty)
@@ -76,25 +80,99 @@ function openInbound(row: any) {
     : "原料快捷入库"
   inboundDrawer.value = true
 }
-async function submitInbound() {
+async function editFromDraft(draft: DraftRecord) {
+  if (draft.entry_type !== "STOCK_INBOUND") {
+    ElMessage.info("出库草稿请在库存流水页面编辑，或直接点击列表中的「直接提交」")
+    return
+  }
+  const payload = draft.payload || {}
+  const itemId = Number(payload.item_id)
+  let item = rows.value.find(row => row.id === itemId)
+  if (!item) {
+    try {
+      const partRows = await api<any[]>("/api/inventory?kind=PART")
+      item = partRows.find(row => row.id === itemId)
+    } catch {
+      item = undefined
+    }
+  }
+  if (!item) {
+    ElMessage.warning("未找到对应的物料")
+    return
+  }
+  editingDraftId.value = draft.id
+  activePart.value = item
+  inboundForm.quantity = Number(payload.quantity ?? 1)
+  inboundForm.unit_cost = Number(payload.unit_cost ?? item.cost_price ?? 0)
+  inboundForm.notes = payload.notes || ""
+  inboundDrawer.value = true
+}
+function buildInboundDraftData() {
+  return {
+    title: `原料入库（${activePart.value.name} × ${Number(inboundForm.quantity)}）`,
+    payload: {
+      item_id: activePart.value.id,
+      quantity: Number(inboundForm.quantity),
+      unit_cost: Number(inboundForm.unit_cost),
+      notes: inboundForm.notes,
+      consume_bom: false
+    }
+  }
+}
+async function saveInboundDraft() {
+  if (!activePart.value) return
   if (Number(inboundForm.quantity) <= 0) {
     return ElMessage.warning("入库数量必须大于 0")
   }
   saving.value = true
   try {
-    await api("/api/stock/inbound", {
-      method: "POST",
-      body: JSON.stringify({
-        item_id: activePart.value.id,
-        quantity: Number(inboundForm.quantity),
-        unit_cost: Number(inboundForm.unit_cost),
-        notes: inboundForm.notes,
-        consume_bom: false
+    const { title, payload } = buildInboundDraftData()
+    if (editingDraftId.value) {
+      await api(`/api/drafts/${editingDraftId.value}`, {
+        method: "PUT",
+        body: JSON.stringify({ title, payload })
       })
-    })
+    } else {
+      await api("/api/drafts", {
+        method: "POST",
+        body: JSON.stringify({ entry_type: "STOCK_INBOUND", title, payload })
+      })
+    }
+    ElMessage.success("草稿已保存")
+    inboundDrawer.value = false
+    editingDraftId.value = null
+    await draftBar.value?.reload()
+  } catch (error: any) {
+    ElMessage.error(error.message)
+  } finally {
+    saving.value = false
+  }
+}
+async function submitInbound() {
+  if (!activePart.value) return
+  if (Number(inboundForm.quantity) <= 0) {
+    return ElMessage.warning("入库数量必须大于 0")
+  }
+  saving.value = true
+  try {
+    const { title, payload } = buildInboundDraftData()
+    if (editingDraftId.value) {
+      await api(`/api/drafts/${editingDraftId.value}`, {
+        method: "PUT",
+        body: JSON.stringify({ title, payload })
+      })
+      await api(`/api/drafts/${editingDraftId.value}/submit`, { method: "POST" })
+      editingDraftId.value = null
+    } else {
+      await api("/api/stock/inbound", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      })
+    }
     ElMessage.success("原料已入库，入库单和缺口数量已自动更新")
     inboundDrawer.value = false
     await load()
+    await draftBar.value?.reload()
   } catch (error: any) {
     ElMessage.error(error.message)
   } finally {
@@ -123,6 +201,13 @@ useLiveRefresh(() => load(true))
       @filter="filterDrawer = true"
       @refresh="load"
     />
+    <DraftUndoBar
+      ref="draftBar"
+      :entry-types="['STOCK_INBOUND', 'STOCK_OUTBOUND']"
+      @edit-draft="editFromDraft"
+      @undone="() => load()"
+      @submitted="() => load()"
+    />
     <div class="content-card">
       <div class="card-head inventory-card-head">
         <h3>{{ pageTitle }}</h3>
@@ -146,12 +231,25 @@ useLiveRefresh(() => load(true))
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="实时结存" width="125" align="right">
+        <el-table-column label="实时结存" :width="kind === 'PRODUCT' ? 170 : 125" align="right">
           <template #default="{ row }">
-            <b :class="row.low_stock ? 'number-negative' : 'number-positive'">
-              {{ displayQty(row.stock_qty) }}
-            </b>
-            {{ row.unit }}
+            <div>
+              <b :class="row.low_stock ? 'number-negative' : 'number-positive'">
+                {{ displayQty(row.stock_qty) }}
+              </b>
+              {{ row.unit }}
+            </div>
+            <div
+              v-if="kind === 'PRODUCT' && (Number(row.semi_finished_qty) > 0 || Number(row.processing_qty) > 0)"
+              class="wip-badges"
+            >
+              <el-tag v-if="Number(row.semi_finished_qty) > 0" size="small" type="info" effect="plain">
+                半成品 {{ productQty(row.semi_finished_qty) }}
+              </el-tag>
+              <el-tag v-if="Number(row.processing_qty) > 0" size="small" type="warning" effect="plain">
+                外协在途 {{ productQty(row.processing_qty) }}
+              </el-tag>
+            </div>
           </template>
         </el-table-column>
         <el-table-column v-if="kind === 'PRODUCT'" label="客单预留" width="105" align="right">
@@ -247,6 +345,7 @@ useLiveRefresh(() => load(true))
       v-model="inboundDrawer"
       title="原料快捷入库"
       size="min(520px, 96vw)"
+      @closed="editingDraftId = null"
     >
       <el-descriptions v-if="activePart" :column="1" border>
         <el-descriptions-item label="原料">
@@ -289,6 +388,9 @@ useLiveRefresh(() => load(true))
         <el-button @click="inboundDrawer = false">
           取消
         </el-button>
+        <el-button :loading="saving" @click="saveInboundDraft">
+          存为草稿
+        </el-button>
         <el-button type="primary" :loading="saving" @click="submitInbound">
           确认入库并生成入库单
         </el-button>
@@ -298,6 +400,13 @@ useLiveRefresh(() => load(true))
 </template>
 
 <style scoped>
+.wip-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 4px;
+}
 .inventory-card-head {
   align-items: center;
 }

@@ -37,8 +37,8 @@ const defaultRootOrder = [
   "/lite-orders",
   "/lite-purchase",
   "/lite-production",
-  "/lite-inventory",
   "/lite-stock-documents",
+  "/lite-inventory",
   "/lite-settings"
 ]
 

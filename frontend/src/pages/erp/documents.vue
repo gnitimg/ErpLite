@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ElMessage } from "element-plus"
+import { ElMessage, ElMessageBox } from "element-plus"
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import {
@@ -12,6 +12,7 @@ import {
   txLabels,
   useLiveRefresh
 } from "./api"
+import DraftUndoBar, { type DraftRecord } from "./components/DraftUndoBar.vue"
 import ListToolbar from "./components/ListToolbar.vue"
 import InfoTip from "./components/InfoTip.vue"
 import PrintBrandHeader from "./components/PrintBrandHeader.vue"
@@ -33,6 +34,8 @@ const filterDrawer = ref(false)
 const documentDialog = ref(false)
 const stockDocumentDirection = ref<StockDocumentDirection>("INBOUND")
 const stockDocumentKey = ref(0)
+const activeDraft = ref<DraftRecord | null>(null)
+const draftBarRef = ref<InstanceType<typeof DraftUndoBar> | null>(null)
 const keyword = ref("")
 const scope = ref("PART")
 const filters = reactive({
@@ -73,7 +76,7 @@ const activeFilterCount = computed(() =>
 const transactionOptions = computed(() => {
   if (isSales.value) return documentTab.value === "returns" ? ["SALE_RETURN_IN"] : ["SALE_OUT"]
   if (direction.value === "inbound" && scope.value === "PART") {
-    return ["PURCHASE_IN", "GENERAL_IN", "OPENING"]
+    return ["PURCHASE_IN", "PRODUCTION_RETURN", "MANUAL_IN", "GENERAL_IN", "OPENING"]
   }
   if (direction.value === "inbound") {
     return [
@@ -114,6 +117,7 @@ async function load(silent = false) {
           (line: any) => line.item_id === filters.itemId
         ))
       )
+    if (!silent) draftBarRef.value?.reload()
   } catch (error: any) {
     ElMessage.error(error.message)
   } finally {
@@ -139,6 +143,39 @@ const detailTotal = computed(() => (detail.value?.lines || []).reduce(
   ),
   0
 ))
+const sheetTitle = computed(() => {
+  if (detail.value?.transaction_type === "SALE_RETURN_IN") return "销 售 退 货 单"
+  return direction.value === "inbound" ? "入 库 单" : "出 库 单"
+})
+const sheetCounterpartyLabel = computed(() => {
+  const txType = detail.value?.transaction_type
+  if (txType === "SALE_RETURN_IN") return "客户"
+  if (txType === "PROCESS_OUT") return "外协厂"
+  return direction.value === "inbound" ? "供应商" : "客户"
+})
+const REVERSIBLE_TYPES = new Set([
+  "GENERAL_IN", "GENERAL_OUT", "MANUAL_IN", "MANUAL_OUT", "PURCHASE_IN", "SALE_OUT"
+])
+function canReverse(row: any) {
+  return Boolean(row && row.status !== "REVERSED" && REVERSIBLE_TYPES.has(row.transaction_type))
+}
+async function reverseRow(row: any) {
+  try {
+    await ElMessageBox.confirm(
+      `确认冲销单据 ${row.transaction_no}？冲销后将生成反向流水并回滚对应库存（若为客单出库将同步回退订单履约数量）。`,
+      "确认冲销",
+      { type: "warning", confirmButtonText: "确认冲销", cancelButtonText: "取消" }
+    )
+    await api(`/api/stock/transactions/${row.id}/reverse`, { method: "POST" })
+    ElMessage.success(`单据 ${row.transaction_no} 已冲销`)
+    if (detail.value?.id === row.id) {
+      drawer.value = false
+    }
+    await load()
+  } catch (error: any) {
+    if (error !== "cancel" && error !== "close") ElMessage.error(error.message)
+  }
+}
 const detailRemarks = computed(() => [
   detail.value?.notes,
   detail.value?.related_order_no ? `订单 ${detail.value.related_order_no}` : "",
@@ -191,10 +228,23 @@ function selectDocumentTab(value: string | number) {
   router.replace({ query })
 }
 function openDocumentDialog(selectedDirection?: StockDocumentDirection) {
+  activeDraft.value = null
   stockDocumentDirection.value = selectedDirection
     || (direction.value === "inbound" ? "INBOUND" : "OUTBOUND")
   stockDocumentKey.value += 1
   documentDialog.value = true
+}
+function editDraft(draft: DraftRecord) {
+  activeDraft.value = draft
+  stockDocumentDirection.value = draft.entry_type === "ORDER_SHIP"
+    ? "OUTBOUND"
+    : (draft.payload?.direction === "OUTBOUND" ? "OUTBOUND" : "INBOUND")
+  stockDocumentKey.value += 1
+  documentDialog.value = true
+}
+function onDocumentSaved() {
+  load(true)
+  draftBarRef.value?.reload()
 }
 async function showSavedDocument(payload: {
   direction: StockDocumentDirection
@@ -273,6 +323,14 @@ useLiveRefresh(() => load(true))
       </el-button>
     </ListToolbar>
 
+    <DraftUndoBar
+      ref="draftBarRef"
+      :entry-types="['STOCK_DOCUMENT', 'ORDER_SHIP']"
+      @edit-draft="editDraft"
+      @undone="() => load()"
+      @submitted="() => load()"
+    />
+
     <section class="content-card">
       <div class="card-head">
         <h3>
@@ -294,9 +352,12 @@ useLiveRefresh(() => load(true))
       </div>
 
       <el-table v-loading="loading" :data="rows" empty-text="暂无单据">
-        <el-table-column prop="transaction_no" label="单号" min-width="190">
+        <el-table-column prop="transaction_no" label="单号" min-width="220">
           <template #default="{ row }">
             <span class="mono">{{ row.transaction_no }}</span>
+            <el-tag v-if="row.status === 'REVERSED'" type="danger" size="small" style="margin-left: 6px">
+              已冲销
+            </el-tag>
           </template>
         </el-table-column>
         <el-table-column label="业务类型" width="130">
@@ -322,13 +383,16 @@ useLiveRefresh(() => load(true))
             {{ formatTime(row.occurred_at) }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="120" fixed="right">
+        <el-table-column label="操作" width="170" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="open(row)">
               查看
             </el-button>
             <el-button link type="primary" @click="printRow(row)">
               打印
+            </el-button>
+            <el-button v-if="canReverse(row)" link type="danger" @click="reverseRow(row)">
+              冲销
             </el-button>
           </template>
         </el-table-column>
@@ -397,18 +461,28 @@ useLiveRefresh(() => load(true))
     <el-drawer
       v-model="drawer"
       class="document-drawer"
-      :title="`${scopeTitle}${title} · ${detail?.transaction_no || ''}`"
       size="min(820px, 98vw)"
     >
+      <template #header>
+        <div style="display: flex; align-items: center; gap: 8px">
+          <span>{{ `${scopeTitle}${title} · ${detail?.transaction_no || ''}` }}</span>
+          <el-tag v-if="detail?.status === 'REVERSED'" type="danger" size="small">
+            已冲销
+          </el-tag>
+        </div>
+      </template>
       <div v-if="detail" ref="drawerSheetRef" class="print-sheet">
         <div class="sheet-head">
           <PrintBrandHeader class="head-brand" />
-          <h1>{{ direction === 'inbound' ? '入 库 单' : '出 库 单' }}</h1>
+          <h1>{{ sheetTitle }}</h1>
+          <span v-if="detail.status === 'REVERSED'" class="sheet-reversed-badge">
+            <el-tag type="danger" size="small">已冲销</el-tag>
+          </span>
           <div class="sheet-no"><span class="no-label">NO.</span><strong>{{ detail.transaction_no }}</strong></div>
         </div>
         <div class="sheet-info">
           <span class="info-party">
-            {{ direction === 'inbound' ? '供应商' : '客户' }}：{{ detail.counterparty_name || '-' }}
+            {{ sheetCounterpartyLabel }}：{{ detail.counterparty_name || '-' }}
           </span>
           <span v-if="detail.counterparty_phone">电话：{{ detail.counterparty_phone }}</span>
           <span v-if="detail.counterparty_address">地址：{{ detail.counterparty_address }}</span>
@@ -469,6 +543,9 @@ useLiveRefresh(() => load(true))
         <el-button @click="drawer = false">
           关闭
         </el-button>
+        <el-button v-if="detail && canReverse(detail)" type="danger" plain @click="reverseRow(detail)">
+          冲销
+        </el-button>
         <el-button type="primary" @click="printDocument">
           打印
         </el-button>
@@ -482,13 +559,16 @@ useLiveRefresh(() => load(true))
       top="2vh"
       destroy-on-close
       class="stock-document-dialog"
+      @close="activeDraft = null"
     >
       <StockDocument
         :key="stockDocumentKey"
         embedded
         :initial-direction="stockDocumentDirection"
         :initial-order-id="routeOrderId"
-        @saved="load(true)"
+        :initial-draft="activeDraft"
+        @saved="onDocumentSaved"
+        @draft-saved="draftBarRef?.reload()"
         @view="showSavedDocument"
       />
     </el-dialog>
@@ -515,6 +595,7 @@ useLiveRefresh(() => load(true))
 .sheet-head { display: grid; grid-template-columns: repeat(12, 1fr); align-items: center; height: 64px; }
 .head-brand { grid-column: 1 / 4; justify-self: start; }
 .sheet-head h1 { grid-column: 5 / 9; margin: 0; text-align: center; font-size: 32px; letter-spacing: .35em; text-indent: .35em; }
+.sheet-reversed-badge { grid-column: 9 / 11; justify-self: center; }
 .sheet-no { grid-column: 11 / 13; justify-self: start; display: flex; align-items: baseline; gap: 8px; font-size: 30px; }
 .sheet-no .no-label { font-family: FangSong, "FangSong_GB2312", "仿宋", "仿宋_GB2312", serif; }
 .sheet-no strong { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }

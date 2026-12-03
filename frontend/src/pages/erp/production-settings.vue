@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { ElMessage } from "element-plus"
-import { onMounted, reactive, ref } from "vue"
+import { computed, onMounted, reactive, ref } from "vue"
+import { useUserStore } from "@/pinia/stores/user"
 import { api, formatTime, useLiveRefresh } from "./api"
 import InfoTip from "./components/InfoTip.vue"
 
+const userStore = useUserStore()
+const isAdmin = computed(() => userStore.roles.includes("ADMIN"))
 const loading = ref(false)
 const saving = ref(false)
 const form = reactive({
@@ -48,12 +51,20 @@ useLiveRefresh(() => load(true))
 <template>
   <div class="erp-page">
     <div class="page-toolbar">
-      <div />
+      <div>
+        <el-alert
+          v-if="!isAdmin"
+          title="仅管理员可修改系统设置（当前为只读模式）"
+          type="info"
+          :closable="false"
+          show-icon
+        />
+      </div>
       <div class="toolbar-right">
         <el-button :loading="loading" @click="() => load()">
           <el-icon><Refresh /></el-icon>刷新
         </el-button>
-        <el-button type="primary" :loading="saving" @click="save">
+        <el-button type="primary" :disabled="!isAdmin" :loading="saving" @click="save">
           保存设置
         </el-button>
       </div>
@@ -66,7 +77,7 @@ useLiveRefresh(() => load(true))
           <InfoTip content="生产位只作为并行排产槽位；这些全局参数会影响未完成客单的预计完成日期。" />
         </h3>
       </div>
-      <el-form label-position="top" class="settings-form">
+      <el-form label-position="top" :disabled="!isAdmin" class="settings-form">
         <el-form-item label="并行生产线数量" required>
           <el-input-number
             v-model="form.line_count"

@@ -115,6 +115,32 @@ function openDetail(row: any) {
   detailDrawer.value = true
 }
 
+const REVERSIBLE_TYPES = new Set([
+  "GENERAL_IN", "GENERAL_OUT", "MANUAL_IN", "MANUAL_OUT", "PURCHASE_IN", "SALE_OUT"
+])
+
+function canReverse(row: any) {
+  return Boolean(row && row.status !== "REVERSED" && REVERSIBLE_TYPES.has(row.transaction_type))
+}
+
+async function reverseRow(row: any) {
+  try {
+    await ElMessageBox.confirm(
+      `确认冲销流水 ${row.transaction_no}？冲销后将生成反向流水并回滚对应库存（若为客单出库将同步回退订单履约数量）。`,
+      "确认冲销",
+      { type: "warning", confirmButtonText: "确认冲销", cancelButtonText: "取消" }
+    )
+    await api(`/api/stock/transactions/${row.id}/reverse`, { method: "POST" })
+    ElMessage.success(`流水 ${row.transaction_no} 已冲销`)
+    if (activeTransaction.value?.id === row.id) {
+      detailDrawer.value = false
+    }
+    await load()
+  } catch (error: any) {
+    if (error !== "cancel" && error !== "close") ElMessage.error(error.message)
+  }
+}
+
 async function saveItemOperation() {
   if (!selectedItem.value || itemForm.quantity <= 0) {
     return ElMessage.warning("请选择物料并填写数量")
@@ -259,9 +285,12 @@ watch(() => route.name, () => load())
           <span>共 {{ rows.length }} 条</span>
         </div>
         <el-table v-loading="loading" :data="rows">
-          <el-table-column label="流水号" min-width="190">
+          <el-table-column label="流水号" min-width="220">
             <template #default="{ row }">
               <span class="mono">{{ row.transaction_no }}</span>
+              <el-tag v-if="row.status === 'REVERSED'" type="danger" size="small" style="margin-left: 6px">
+                已冲销
+              </el-tag>
             </template>
           </el-table-column>
           <el-table-column label="发生时间" width="175">
@@ -293,10 +322,13 @@ watch(() => route.name, () => load())
               </template>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="90" fixed="right">
+          <el-table-column label="操作" width="140" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" @click="openDetail(row)">
                 详情
+              </el-button>
+              <el-button v-if="canReverse(row)" link type="danger" @click="reverseRow(row)">
+                冲销
               </el-button>
             </template>
           </el-table-column>
@@ -458,6 +490,9 @@ watch(() => route.name, () => load())
         <el-descriptions :column="2" border>
           <el-descriptions-item label="流水号" :span="2">
             <span class="mono">{{ activeTransaction.transaction_no }}</span>
+            <el-tag v-if="activeTransaction.status === 'REVERSED'" type="danger" size="small" style="margin-left: 8px">
+              已冲销
+            </el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="业务类型">
             {{ txLabels[activeTransaction.transaction_type] || activeTransaction.transaction_type }}
@@ -507,6 +542,14 @@ watch(() => route.name, () => load())
             </template>
           </el-table-column>
         </el-table>
+      </template>
+      <template v-if="activeTransaction && canReverse(activeTransaction)" #footer>
+        <el-button @click="detailDrawer = false">
+          关闭
+        </el-button>
+        <el-button type="danger" plain @click="reverseRow(activeTransaction)">
+          冲销该流水
+        </el-button>
       </template>
     </el-drawer>
   </div>

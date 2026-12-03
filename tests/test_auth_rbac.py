@@ -10,6 +10,7 @@
 """
 from pathlib import Path
 import sys
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,12 +20,15 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
+import app.auth as auth_module
+import app.backup as backup_module
 import app.main as main_module
 from app.auth import (
     create_access_token,
     emergency_admin_credentials,
     required_role_for,
     validate_auth_config,
+    verify_token,
 )
 from app.database import Base, get_db
 from app.models import OperationLog, User
@@ -35,7 +39,7 @@ client = TestClient(main_module.app)
 
 
 @pytest.fixture()
-def db(monkeypatch):
+def db(tmp_path, monkeypatch):
     # StaticPool + check_same_thread=False：TestClient 的工作线程与测试线程必须共享
     # 同一个内存库连接，否则各自看到的是空数据库。
     engine = create_engine(
@@ -57,6 +61,7 @@ def db(monkeypatch):
 
     main_module.app.dependency_overrides[get_db] = override_get_db
     monkeypatch.setattr(main_module, "SessionLocal", factory)
+    monkeypatch.setattr(backup_module, "BACKUP_DIRECTORY", tmp_path)
     yield factory
     main_module.app.dependency_overrides.pop(get_db, None)
 
@@ -210,7 +215,8 @@ def test_required_role_rules():
     assert required_role_for("/api/system/document-numbering", "PUT") == "ADMIN"
     assert required_role_for("/api/v1/users/me/navigation", "PUT") == "VIEWER"
     assert required_role_for("/api/system/calendar/exceptions", "GET") == "VIEWER"
-    assert required_role_for("/api/system/calendar/exceptions", "POST") == "OPERATOR"
+    assert required_role_for("/api/system/calendar/exceptions", "POST") == "ADMIN"
+    assert required_role_for("/api/system/calendar/exceptions/1", "DELETE") == "ADMIN"
 
 
 def test_business_api_requires_login(db):
@@ -506,3 +512,98 @@ def test_emergency_admin_username_rotation(db, monkeypatch):
     assert client.get("/api/v1/users/me", headers=auth(old_token)).status_code == 401
     new_token = login_token("emergency_b", "break-glass-pass-123")
     assert client.get("/api/orders", headers=auth(new_token)).status_code == 200
+
+
+# ─────────────── 验证码移除、单次登录限流与 6 小时保活 ───────────────
+
+def test_captcha_endpoint_removed(db):
+    assert client.get("/api/v1/auth/captcha").status_code == 401
+    user_id = add_user(db, "captcha_check", "VIEWER", "Pass-123456")
+    token = create_access_token(user_id, "captcha_check", "VIEWER")
+    assert client.get("/api/v1/auth/captcha", headers=auth(token)).status_code == 404
+
+
+def test_register_without_captcha_and_without_ip_rate_limit(db):
+    # 重复失败的注册（弱口令）不再触发按 IP 的 429 限流
+    for _ in range(12):
+        res = client.post("/api/v1/auth/register", json={"username": "weakuser", "password": "weakpassword"})
+        assert res.status_code == 400
+
+    # 蜜罐字段命中仍拒绝
+    bot_res = client.post(
+        "/api/v1/auth/register",
+        json={"username": "botuser", "password": "Pass123456", "website": "https://spam.example"},
+    )
+    assert bot_res.status_code == 403
+
+    # 无需验证码即可完成首次管理员与后续普通用户注册
+    first = client.post("/api/v1/auth/register", json={"username": "first_admin", "password": "Pass123456"})
+    assert first.status_code == 201
+    first_data = first.json()["data"]
+    assert first_data["role"] == "ADMIN"
+    assert first_data["is_first_admin"] is True
+    first_payload = verify_token(first_data["token"])
+    assert first_payload["exp"] - first_payload["iat"] == 6 * 3600
+
+    second = client.post("/api/v1/auth/register", json={"username": "second_op", "password": "Pass123456"})
+    assert second.status_code == 201
+    second_data = second.json()["data"]
+    assert second_data["role"] == "OPERATOR"
+    assert second_data["is_first_admin"] is False
+
+
+def test_login_rate_limit_resets_after_successful_login(db):
+    add_user(db, "op1", "OPERATOR", "Pass-123456")
+    # 9 次失败后成功登录，失败计数在单次登录完成后清零
+    for _ in range(9):
+        res = client.post("/api/v1/auth/login", json={"username": "op1", "password": "wrong"})
+        assert res.status_code == 401
+    ok = client.post("/api/v1/auth/login", json={"username": "op1", "password": "Pass-123456"})
+    assert ok.status_code == 200
+    login_payload = verify_token(ok.json()["data"]["token"])
+    assert login_payload["exp"] - login_payload["iat"] == 6 * 3600
+
+    # 再错 5 次不会因之前的失败累加而立即被 429 拦截
+    for _ in range(5):
+        res = client.post("/api/v1/auth/login", json={"username": "op1", "password": "wrong"})
+        assert res.status_code == 401
+
+    # 同一次登录尝试连续失败达到 10 次才触发 429
+    for _ in range(5):
+        res = client.post("/api/v1/auth/login", json={"username": "op1", "password": "wrong"})
+        assert res.status_code == 401
+    blocked = client.post("/api/v1/auth/login", json={"username": "op1", "password": "wrong"})
+    assert blocked.status_code == 429
+
+
+def test_login_session_sliding_keepalive_six_hours(db, monkeypatch):
+    user_id = add_user(db, "keepalive_op", "OPERATOR", "Pass-123456")
+    now = int(time.time())
+    clock = [now - 400]
+    monkeypatch.setattr(auth_module.time, "time", lambda: clock[0])
+    stale_enough_token = create_access_token(user_id, "keepalive_op", "OPERATOR", "KeepAlive")
+
+    clock[0] = now
+    # 业务接口返回 X-Refreshed-Token，且新令牌有效期为 6 小时
+    res = client.get("/api/orders", headers=auth(stale_enough_token))
+    assert res.status_code == 200
+    refreshed = res.headers.get("X-Refreshed-Token")
+    assert refreshed
+    refreshed_payload = verify_token(refreshed)
+    assert refreshed_payload["exp"] - refreshed_payload["iat"] == 6 * 3600
+
+    # /api/version 不触发续期
+    ver_res = client.get("/api/version", headers=auth(stale_enough_token))
+    assert ver_res.status_code == 200
+    assert "X-Refreshed-Token" not in ver_res.headers
+
+    # 应急管理员令牌不参与滑动续期
+    monkeypatch.setenv("ERP_ENABLE_EMERGENCY_ADMIN", "1")
+    monkeypatch.setenv("ERP_EMERGENCY_ADMIN_USER", "emg")
+    monkeypatch.setenv("ERP_EMERGENCY_ADMIN_PASSWORD", "break-glass-pass-123")
+    clock[0] = now - 400
+    emg_token = create_access_token(0, "emg", "ADMIN", "应急管理员", ttl_seconds=7200)
+    clock[0] = now
+    emg_res = client.get("/api/orders", headers=auth(emg_token))
+    assert emg_res.status_code == 200
+    assert "X-Refreshed-Token" not in emg_res.headers

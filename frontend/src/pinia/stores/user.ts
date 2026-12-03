@@ -42,22 +42,6 @@ function normalizeNavigationConfig(
   delete childOrder["/lite-finance"]
   delete childOrder["/lite-catalog"]
 
-  const salesOrder = childOrder["/lite-orders"] || []
-  if (salesOrder.length) {
-    childOrder["/lite-orders"] = uniquePaths([
-      ...salesOrder.filter(path => path !== "finance"),
-      "finance"
-    ])
-  }
-
-  const settingsOrder = childOrder["/lite-settings"] || []
-  if (settingsOrder.length) {
-    childOrder["/lite-settings"] = uniquePaths([
-      "items",
-      ...settingsOrder.filter(path => path !== "items")
-    ])
-  }
-
   return {
     root_order: uniquePaths(source.root_order || [])
       .filter(path => !retiredNavigationRoots.has(path)),
@@ -107,7 +91,11 @@ export const useUserStore = defineStore("user", () => {
 
   // 修改当前用户自己的密码（首次登录强制改密走同一入口）
   const changePassword = async (oldPassword: string, newPassword: string) => {
-    await changePasswordApi({ old_password: oldPassword, new_password: newPassword })
+    const res = await changePasswordApi({ old_password: oldPassword, new_password: newPassword })
+    if (res?.data?.token) {
+      token.value = res.data.token
+      _setToken(res.data.token)
+    }
     mustChangePassword.value = false
   }
 

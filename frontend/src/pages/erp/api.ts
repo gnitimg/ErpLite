@@ -1,6 +1,7 @@
+import { ElNotification } from "element-plus"
 import { onActivated, onBeforeUnmount, onDeactivated, onMounted } from "vue"
 import { backendErrorMessage } from "@/common/utils/api-error"
-import { getToken, removeToken } from "@/common/utils/local-storage"
+import { getToken, removeToken, setToken } from "@/common/utils/local-storage"
 
 const clientId = crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`
 
@@ -43,20 +44,95 @@ function bearerHeaders(extra: Record<string, string> = {}) {
   }
 }
 
+function syncRefreshedToken(response: Response) {
+  const refreshed = response.headers.get("X-Refreshed-Token")
+  if (refreshed) setToken(refreshed)
+}
+
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
+let currentDataEpoch: number | null = null
+
+export function getDataEpoch() {
+  return currentDataEpoch
+}
+
+export function syncDataEpoch(epoch: number | null | undefined) {
+  if (epoch === null || epoch === undefined || !Number.isFinite(epoch)) return
+  const prev = currentDataEpoch
+  currentDataEpoch = epoch
+  if (prev !== null && epoch !== prev) {
+    const rollbackEvent: DataChangeEvent = {
+      id: Date.now(),
+      source: "",
+      occurred_at: new Date().toISOString(),
+      epoch,
+      kind: "rollback",
+    }
+    notificationSubscribers.forEach(subscriber => subscriber(rollbackEvent))
+    liveRefreshSubscribers.forEach(subscriber => subscriber(rollbackEvent))
+  }
+}
+
+function writeEpochHeaders(method?: string): Record<string, string> {
+  const upper = String(method || "GET").toUpperCase()
+  if (!WRITE_METHODS.has(upper) || currentDataEpoch === null) return {}
+  return { "X-ERP-Data-Epoch": String(currentDataEpoch) }
+}
+
+function handleEpochHeader(response: Response) {
+  const raw = response.headers.get("X-ERP-Data-Epoch")
+  if (raw !== null && raw.trim() !== "") {
+    syncDataEpoch(Number(raw))
+  }
+}
+
+function handleEpochConflictError(err: ApiError) {
+  if (err.status !== 409 || !err.detail || typeof err.detail !== "object") return
+  const detail = err.detail as { code?: unknown, current_epoch?: unknown }
+  if (detail.code !== "DATA_EPOCH_CHANGED") return
+  const serverEpoch = Number(detail.current_epoch)
+  if (Number.isFinite(serverEpoch)) {
+    syncDataEpoch(serverEpoch)
+  } else {
+    const rollbackEvent: DataChangeEvent = {
+      id: Date.now(),
+      source: "",
+      occurred_at: new Date().toISOString(),
+      kind: "rollback",
+    }
+    notificationSubscribers.forEach(subscriber => subscriber(rollbackEvent))
+    liveRefreshSubscribers.forEach(subscriber => subscriber(rollbackEvent))
+  }
+  ElNotification({
+    title: "数据已被管理员全局回退",
+    message: err.message,
+    type: "error",
+    position: "top-right",
+    duration: 9000,
+  })
+}
+
 export async function api<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
     ...options,
     headers: {
       "Content-Type": "application/json",
       ...bearerHeaders(),
+      ...writeEpochHeaders(options.method),
       ...(options.headers as Record<string, string> | undefined || {})
     }
   })
+  handleEpochHeader(response)
   if (response.status === 401) {
     removeToken()
     redirectToLogin()
   }
-  if (!response.ok) throw await responseError(response)
+  if (!response.ok) {
+    const err = await responseError(response)
+    handleEpochConflictError(err)
+    throw err
+  }
+  syncRefreshedToken(response)
   return response.status === 204 ? (undefined as T) : response.json()
 }
 
@@ -66,14 +142,21 @@ export async function apiBlob(path: string, options: RequestInit = {}): Promise<
     ...options,
     headers: {
       ...bearerHeaders(),
+      ...writeEpochHeaders(options.method),
       ...(options.headers as Record<string, string> | undefined || {})
     }
   })
+  handleEpochHeader(response)
   if (response.status === 401) {
     removeToken()
     redirectToLogin()
   }
-  if (!response.ok) throw await responseError(response)
+  if (!response.ok) {
+    const err = await responseError(response)
+    handleEpochConflictError(err)
+    throw err
+  }
+  syncRefreshedToken(response)
   return response.blob()
 }
 
@@ -81,25 +164,43 @@ export interface DataChangeEvent {
   id: number
   source: string
   occurred_at: string
+  epoch?: number
+  kind?: "change" | "rollback"
 }
 
 const liveRefreshSubscribers = new Set<(event: DataChangeEvent) => void>()
+const notificationSubscribers = new Set<(event: DataChangeEvent) => void>()
 let sharedEventSource: EventSource | undefined
 let pollTimer: ReturnType<typeof setInterval> | undefined
 let lastVersion = -1
+let lastPollEpoch = -1
+
+function hasSubscribers() {
+  return liveRefreshSubscribers.size > 0 || notificationSubscribers.size > 0
+}
 
 const realtimeMode = (import.meta.env.VITE_REALTIME_MODE as string | undefined) || "sse"
 
 function startPolling() {
-  if (pollTimer || !liveRefreshSubscribers.size) return
+  if (pollTimer || !hasSubscribers()) return
   const tick = async () => {
     try {
-      const data = await api<{ version: number }>("/api/version")
-      if (lastVersion >= 0 && data.version !== lastVersion) {
-        const event: DataChangeEvent = { id: data.version, source: "", occurred_at: new Date().toISOString() }
+      const data = await api<{ version: number, epoch?: number }>("/api/version")
+      const nextEpoch = typeof data.epoch === "number" ? data.epoch : lastPollEpoch
+      const epochChanged = lastPollEpoch >= 0 && nextEpoch !== lastPollEpoch
+      if ((lastVersion >= 0 && data.version !== lastVersion) || epochChanged) {
+        const event: DataChangeEvent = {
+          id: data.version,
+          source: "",
+          occurred_at: new Date().toISOString(),
+          epoch: nextEpoch,
+          kind: epochChanged ? "rollback" : "change",
+        }
+        notificationSubscribers.forEach(subscriber => subscriber(event))
         liveRefreshSubscribers.forEach(subscriber => subscriber(event))
       }
       lastVersion = data.version
+      lastPollEpoch = nextEpoch
     } catch {
       // 轮询失败静默重试，不打断页面
     }
@@ -109,10 +210,11 @@ function startPolling() {
 }
 
 function stopPollingIfIdle() {
-  if (liveRefreshSubscribers.size) return
+  if (hasSubscribers()) return
   if (pollTimer) clearInterval(pollTimer)
   pollTimer = undefined
   lastVersion = -1
+  lastPollEpoch = -1
 }
 
 function startEventSource() {
@@ -120,10 +222,11 @@ function startEventSource() {
     startPolling()
     return
   }
-  if (sharedEventSource || !liveRefreshSubscribers.size) return
+  if (sharedEventSource || !hasSubscribers()) return
   sharedEventSource = new EventSource("/api/events")
   sharedEventSource.addEventListener("data-change", (message) => {
     const event = JSON.parse((message as MessageEvent).data) as DataChangeEvent
+    notificationSubscribers.forEach(subscriber => subscriber(event))
     if (event.source === clientId) return
     liveRefreshSubscribers.forEach(subscriber => subscriber(event))
   })
@@ -134,9 +237,18 @@ function stopEventSourceIfIdle() {
     stopPollingIfIdle()
     return
   }
-  if (liveRefreshSubscribers.size) return
+  if (hasSubscribers()) return
   sharedEventSource?.close()
   sharedEventSource = undefined
+}
+
+export function subscribeDataChanges(subscriber: (event: DataChangeEvent) => void) {
+  notificationSubscribers.add(subscriber)
+  startEventSource()
+  return () => {
+    notificationSubscribers.delete(subscriber)
+    stopEventSourceIfIdle()
+  }
 }
 
 export function useLiveRefresh(

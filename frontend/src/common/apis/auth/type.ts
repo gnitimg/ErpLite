@@ -5,4 +5,4 @@ export interface ChangePasswordRequestData {
   new_password: string
 }
 
-export type ChangePasswordResponseData = ApiResponseData<{ ok: boolean }>
+export type ChangePasswordResponseData = ApiResponseData<{ ok: boolean, token?: string }>

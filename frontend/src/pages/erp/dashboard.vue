@@ -233,7 +233,7 @@ useLiveRefresh(() => load(true))
             <router-link class="quick-action" to="/lite-stock-documents/list">
               <strong>库存单据</strong><span>开入库单或开出库单</span>
             </router-link>
-            <router-link class="quick-action" to="/lite-inventory/history">
+            <router-link class="quick-action" to="/lite-stock-documents/history">
               <strong>查看库存流水</strong><span>按时间追溯库存变化</span>
             </router-link>
             <router-link class="quick-action" to="/lite-orders/documents">

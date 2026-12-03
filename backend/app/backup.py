@@ -5,16 +5,18 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import secrets
 from typing import Any
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from sqlalchemy import Date, DateTime, select
+from sqlalchemy import Date, DateTime, delete, select
 from sqlalchemy.orm import Session
 
 from .database import PROJECT_ROOT
 from .models import (
     CustomerCredit,
     DocumentNumberRule,
+    EntryDraft,
     ExternalProcessingBatch,
     InventoryItem,
     Mold,
@@ -42,15 +44,32 @@ from .models import (
     StockTransactionItem,
     User,
 )
+from .realtime import bump_data_epoch, rolled_back_operations
 
 
 BACKUP_DIRECTORY = PROJECT_ROOT / "backups"
+AUTO_BACKUP_DEFAULT_KEEP = 50
+
+
+def auto_backup_enabled() -> bool:
+    """是否每次业务写操作成功后自动创建快照。"""
+    return os.getenv("ERP_AUTO_BACKUP_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
+
+
+def auto_backup_keep_limit() -> int:
+    raw = os.getenv("ERP_AUTO_BACKUP_KEEP", "").strip()
+    if not raw:
+        return AUTO_BACKUP_DEFAULT_KEEP
+    try:
+        return int(raw)
+    except ValueError:
+        return AUTO_BACKUP_DEFAULT_KEEP
 
 
 def backup_storage_mode() -> str:
     """备份存储：默认本地文件；Serverless 部署设 ERP_BACKUP_STORAGE=db 存数据库。"""
     return "db" if os.getenv("ERP_BACKUP_STORAGE", "").strip().lower() == "db" else "file"
-BACKUP_SCHEMA_VERSION = 23
+BACKUP_SCHEMA_VERSION = 25
 BACKUP_TABLES = (
     InventoryItem.__table__,
     SalesOrder.__table__,
@@ -79,8 +98,10 @@ BACKUP_TABLES = (
     CustomerCredit.__table__,
     User.__table__,
     OperationLog.__table__,
+    EntryDraft.__table__,
 )
 DELETE_TABLES = (
+    EntryDraft.__table__,
     CustomerCredit.__table__,
     PaymentAllocation.__table__,
     Payment.__table__,
@@ -171,7 +192,7 @@ def _load_archive_bytes(data: bytes) -> dict[str, Any]:
         raise BackupError("备份版本与当前系统不兼容")
     if not isinstance(payload.get("created_at"), str):
         raise BackupError("备份缺少有效的创建时间")
-    if payload.get("backup_type", "MANUAL") not in {"MANUAL", "PRE_RESTORE"}:
+    if payload.get("backup_type", "MANUAL") not in {"MANUAL", "PRE_RESTORE", "AUTO"}:
         raise BackupError("备份类型无效")
     tables = payload.get("tables")
     if not isinstance(tables, dict):
@@ -390,6 +411,21 @@ def _load_archive_bytes(data: bytes) -> dict[str, Any]:
             )
         ])
         payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 23:
+        tables.setdefault("entry_drafts", [])
+        for row in tables.get("external_processing_batches", []):
+            row.setdefault("scrap_quantity", 0)
+        for row in tables.get("purchase_commitments", []):
+            row.setdefault("related_transaction_id", None)
+        for row in tables.get("sales_orders", []):
+            row.setdefault("created_by_user_id", None)
+            row.setdefault("submitted_by_user_id", None)
+            row.setdefault("submitted_at", None)
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
+    if schema_version <= 24:
+        for row in tables.get("users", []):
+            row.setdefault("token_version", 0)
+        payload["schema_version"] = BACKUP_SCHEMA_VERSION
     required_names = {table.name for table in BACKUP_TABLES}
     if set(tables) != required_names:
         raise BackupError("备份包含的数据表与当前系统不一致")
@@ -490,8 +526,13 @@ def create_backup_archive(
         "database_dialect": db.bind.dialect.name if db.bind else "unknown",
         "tables": tables,
     }
-    prefix = "erp-pre-restore" if backup_type == "PRE_RESTORE" else "erp-backup"
-    filename = f"{prefix}-{created_at.strftime('%Y%m%d-%H%M%S-%f')}.zip"
+    prefix_map = {
+        "PRE_RESTORE": "erp-pre-restore",
+        "AUTO": "erp-auto",
+    }
+    prefix = prefix_map.get(backup_type, "erp-backup")
+    suffix = f"-{secrets.token_hex(2)}" if backup_type == "AUTO" else ""
+    filename = f"{prefix}-{created_at.strftime('%Y%m%d-%H%M%S-%f')}{suffix}.zip"
     buffer = BytesIO()
     with ZipFile(buffer, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
         archive.writestr("backup.json", json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
@@ -516,6 +557,41 @@ def create_backup_archive(
         if temporary.exists():
             temporary.unlink()
     return _metadata(target, payload)
+
+
+def prune_auto_backups(db: Session, keep: int | None = None) -> int:
+    limit = auto_backup_keep_limit() if keep is None else keep
+    if limit <= 0:
+        return 0
+    if backup_storage_mode() == "db":
+        stale_ids = db.scalars(
+            select(BackupArchive.id)
+            .where(BackupArchive.backup_type == "AUTO")
+            .order_by(BackupArchive.created_at.desc(), BackupArchive.id.desc())
+            .offset(limit)
+        ).all()
+        if not stale_ids:
+            return 0
+        db.execute(delete(BackupArchive).where(BackupArchive.id.in_(stale_ids)))
+        db.commit()
+        return len(stale_ids)
+    if not BACKUP_DIRECTORY.exists():
+        return 0
+    paths = sorted(BACKUP_DIRECTORY.glob("erp-auto-*.zip"), key=lambda item: item.name, reverse=True)
+    removed = 0
+    for stale in paths[limit:]:
+        try:
+            stale.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def create_auto_backup_archive(db: Session, source_operation: str) -> dict[str, Any]:
+    metadata = create_backup_archive(db, "AUTO", source_operation[:255])
+    prune_auto_backups(db)
+    return metadata
 
 
 def _validate_rebuilt_state(db: Session) -> None:
@@ -566,6 +642,17 @@ def _validate_rebuilt_state(db: Session) -> None:
     if invalid_material_reservations is not None:
         raise BackupError("生产计划包含无效的物料预留")
 
+    negative_item = db.scalars(
+        select(InventoryItem).where(
+            (InventoryItem.stock_qty < -1e-9)
+            | (InventoryItem.semi_finished_qty < 0)
+            | (InventoryItem.processing_qty < 0)
+            | (InventoryItem.sample_stock_qty < 0)
+        )
+    ).first()
+    if negative_item is not None:
+        raise BackupError(f"物料 {negative_item.sku} 存在负数库存，无法安全完成恢复")
+
 
 def restore_backup_archive(db: Session, path: Path | str) -> dict[str, Any]:
     if backup_storage_mode() == "db":
@@ -589,19 +676,27 @@ def restore_backup_archive(db: Session, path: Path | str) -> dict[str, Any]:
 
     db.rollback()
     try:
+        from .planning import acquire_planner_lock, recalculate_production_plan
+        from .services import rebalance_product_reservations
+
+        acquire_planner_lock(db)
+        backup_max_log_id = max(
+            (int(row.get("id") or 0) for row in decoded_tables.get("operation_logs", [])),
+            default=0,
+        )
+        rb_count, rb_ops = rolled_back_operations(db, backup_max_log_id)
         for table in DELETE_TABLES:
             db.execute(table.delete())
         for table in BACKUP_TABLES:
             rows = decoded_tables[table.name]
             if rows:
                 db.execute(table.insert(), rows)
-        from .planning import recalculate_production_plan
-        from .services import rebalance_product_reservations
 
         product_ids = set(db.scalars(select(InventoryItem.id).where(InventoryItem.kind == "PRODUCT")).all())
         rebalance_product_reservations(db, product_ids)
         recalculate_production_plan(db)
         _validate_rebuilt_state(db)
+        new_epoch = bump_data_epoch(db)
         db.commit()
     except Exception as error:
         db.rollback()
@@ -622,4 +717,7 @@ def restore_backup_archive(db: Session, path: Path | str) -> dict[str, Any]:
         "restored_backup": restored,
         "safety_backup": safety_backup,
         "restored_records": restored["total_records"],
+        "data_epoch": new_epoch,
+        "rolled_back_count": rb_count,
+        "rolled_back_operations": rb_ops,
     }

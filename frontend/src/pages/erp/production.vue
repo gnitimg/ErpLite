@@ -2,6 +2,7 @@
 import { ElMessage, ElMessageBox } from "element-plus"
 import { computed, onMounted, reactive, ref } from "vue"
 import { api, formatDate, productQty, useLiveRefresh } from "./api"
+import DraftUndoBar, { type DraftRecord } from "./components/DraftUndoBar.vue"
 import InfoTip from "./components/InfoTip.vue"
 
 const loading = ref(false)
@@ -10,6 +11,8 @@ const rows = ref<any[]>([])
 const statusFilter = ref("ACTIVE")
 const completionDrawer = ref(false)
 const activeRun = ref<any>(null)
+const draftBar = ref<InstanceType<typeof DraftUndoBar> | null>(null)
+const editingDraftId = ref<number | null>(null)
 const form = reactive({ qualified_quantity: 1, scrap_quantity: 0, completion_date: "", notes: "" })
 const today = () => new Date().toISOString().slice(0, 10)
 const visibleRows = computed(() => statusFilter.value === "ACTIVE"
@@ -27,6 +30,7 @@ async function load(silent = false) {
   }
 }
 function openCompletion(row: any) {
+  editingDraftId.value = null
   activeRun.value = row
   form.qualified_quantity = Number(row.planned_quantity)
   form.scrap_quantity = 0
@@ -34,16 +38,78 @@ function openCompletion(row: any) {
   form.notes = ""
   completionDrawer.value = true
 }
+function editFromDraft(draft: DraftRecord) {
+  const payload = draft.payload || {}
+  const run = rows.value.find(row => row.id === Number(payload.run_id))
+  if (!run) {
+    ElMessage.warning("未找到对应的生产批次")
+    return
+  }
+  editingDraftId.value = draft.id
+  activeRun.value = run
+  form.qualified_quantity = Number(payload.qualified_quantity ?? run.planned_quantity ?? 1)
+  form.scrap_quantity = Number(payload.scrap_quantity ?? 0)
+  form.completion_date = payload.completion_date || today()
+  form.notes = payload.notes || ""
+  completionDrawer.value = true
+}
 function materialShortageText(row: any) {
   return (row.material_shortages || [])
     .map((item: any) => `${item.name}缺 ${productQty(item.shortage_quantity)} ${item.unit}`)
     .join("；")
 }
-async function completeRun() {
+function buildDraftData() {
+  const qualified = Number(form.qualified_quantity)
+  const scrap = Number(form.scrap_quantity)
+  return {
+    title: `完工登记 ${activeRun.value.run_no}（${activeRun.value.product_name} × ${qualified}）`,
+    payload: {
+      run_id: activeRun.value.id,
+      qualified_quantity: qualified,
+      scrap_quantity: scrap,
+      completion_date: form.completion_date,
+      notes: form.notes
+    }
+  }
+}
+async function saveDraft() {
+  if (!activeRun.value) return
   const qualified = Number(form.qualified_quantity)
   const scrap = Number(form.scrap_quantity)
   if (!Number.isInteger(qualified) || qualified <= 0) return ElMessage.warning("合格数量必须是正整数")
   if (scrap < 0 || !Number.isInteger(scrap)) return ElMessage.warning("报废数量必须是非负整数")
+  if (!form.completion_date) return ElMessage.warning("请选择完成日期")
+  saving.value = true
+  try {
+    const { title, payload } = buildDraftData()
+    if (editingDraftId.value) {
+      await api(`/api/drafts/${editingDraftId.value}`, {
+        method: "PUT",
+        body: JSON.stringify({ title, payload })
+      })
+    } else {
+      await api("/api/drafts", {
+        method: "POST",
+        body: JSON.stringify({ entry_type: "PRODUCTION_COMPLETE", title, payload })
+      })
+    }
+    ElMessage.success("草稿已保存")
+    completionDrawer.value = false
+    editingDraftId.value = null
+    await draftBar.value?.reload()
+  } catch (error: any) {
+    ElMessage.error(error.message)
+  } finally {
+    saving.value = false
+  }
+}
+async function completeRun() {
+  if (!activeRun.value) return
+  const qualified = Number(form.qualified_quantity)
+  const scrap = Number(form.scrap_quantity)
+  if (!Number.isInteger(qualified) || qualified <= 0) return ElMessage.warning("合格数量必须是正整数")
+  if (scrap < 0 || !Number.isInteger(scrap)) return ElMessage.warning("报废数量必须是非负整数")
+  if (!form.completion_date) return ElMessage.warning("请选择完成日期")
   const total = qualified + scrap
   if (total > Number(activeRun.value.planned_quantity)) {
     const excess = total - Number(activeRun.value.planned_quantity)
@@ -55,12 +121,23 @@ async function completeRun() {
   }
   saving.value = true
   try {
-    await api(`/api/production/runs/${activeRun.value.id}/complete`, { method: "POST", body: JSON.stringify(form) })
+    if (editingDraftId.value) {
+      const { title, payload } = buildDraftData()
+      await api(`/api/drafts/${editingDraftId.value}`, {
+        method: "PUT",
+        body: JSON.stringify({ title, payload })
+      })
+      await api(`/api/drafts/${editingDraftId.value}/submit`, { method: "POST" })
+      editingDraftId.value = null
+    } else {
+      await api(`/api/production/runs/${activeRun.value.id}/complete`, { method: "POST", body: JSON.stringify(form) })
+    }
     ElMessage.success(activeRun.value.requires_external_processing
       ? `审核通过，合格品已进入半成品库存，等待${activeRun.value.external_process_name}`
       : "审核通过，合格品已进入成品库存")
     completionDrawer.value = false
     await load()
+    await draftBar.value?.reload()
   } catch (error: any) {
     ElMessage.error(error.message)
   } finally {
@@ -83,6 +160,13 @@ useLiveRefresh(() => load(true))
         </el-button>
       </div>
     </div>
+    <DraftUndoBar
+      ref="draftBar"
+      :entry-types="['PRODUCTION_COMPLETE']"
+      @edit-draft="editFromDraft"
+      @undone="() => load()"
+      @submitted="() => load()"
+    />
     <section class="content-card">
       <div class="card-head">
         <h3>
@@ -148,7 +232,7 @@ useLiveRefresh(() => load(true))
         </el-table-column>
       </el-table>
     </section>
-    <el-drawer v-model="completionDrawer" title="登记生产完工" size="min(520px, 96vw)">
+    <el-drawer v-model="completionDrawer" title="登记生产完工" size="min(520px, 96vw)" @closed="editingDraftId = null">
       <el-descriptions v-if="activeRun" :column="1" border>
         <el-descriptions-item label="批次">
           {{ activeRun.run_no }}
@@ -167,7 +251,7 @@ useLiveRefresh(() => load(true))
         style="margin-top: 16px"
       />
       <el-alert
-        v-else-if="activeRun && !activeRun.materials_ready"
+        v-if="activeRun && !activeRun.materials_ready"
         :title="`当前材料不足：${materialShortageText(activeRun)}。理论排期仍保留，但实际完工会在库存不足时被阻止。`"
         type="warning"
         :closable="false"
@@ -188,7 +272,11 @@ useLiveRefresh(() => load(true))
       <div class="drawer-footer">
         <el-button @click="completionDrawer = false">
           取消
-        </el-button><el-button type="primary" :loading="saving" @click="completeRun">
+        </el-button>
+        <el-button :loading="saving" @click="saveDraft">
+          存为草稿
+        </el-button>
+        <el-button type="primary" :loading="saving" @click="completeRun">
           {{ activeRun?.requires_external_processing ? '完工并入半成品库' : '确认完工并入库' }}
         </el-button>
       </div>

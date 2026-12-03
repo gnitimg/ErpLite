@@ -18,6 +18,7 @@ from .models import (
     OrderShipmentAllocation,
     Payment,
     ProductBomItem,
+    ProductionAllocation,
     ProductionRun,
     Receivable,
     SalesOrder,
@@ -33,13 +34,20 @@ _logger = logging.getLogger("uvicorn.error")
 
 
 def client_ip(request: Request) -> str:
-    """从请求中解析客户端 IP 地址。优先使用反向代理头，最后回退到连接地址。"""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    real_ip = request.headers.get("x-real-ip")
-    if real_ip:
-        return real_ip.strip()
+    """解析客户端 IP 地址。默认仅信任直连地址，仅在显式开启可信代理开关时解析代理头。"""
+    trust_proxy = (
+        os.getenv("ERP_TRUST_PROXY", "").strip().lower() in {"1", "true", "yes"}
+        or os.getenv("VERCEL", "").strip() == "1"
+    )
+    if trust_proxy:
+        real_ip = request.headers.get("x-real-ip")
+        if real_ip and real_ip.strip():
+            return real_ip.strip()
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            parts = [part.strip() for part in forwarded.split(",") if part.strip()]
+            if parts:
+                return parts[-1]
     return request.client.host if request.client else "unknown"
 
 
@@ -799,8 +807,22 @@ def order_workflow_dict(db: Session, order: SalesOrder) -> dict:
         if not line.product.bom_components:
             missing_bom.append({"product_id": line.product_id, "sku": line.product.sku, "name": line.product.name})
             continue
+        running_covered = float(
+            db.scalar(
+                select(func.coalesce(func.sum(ProductionAllocation.quantity), 0))
+                .join(ProductionRun, ProductionRun.id == ProductionAllocation.production_run_id)
+                .where(
+                    ProductionAllocation.order_item_id == line.id,
+                    ProductionRun.status == "RUNNING",
+                )
+            )
+            or 0
+        )
+        effective_material_demand = max(float(production_required) - running_covered, 0.0)
+        if effective_material_demand <= 1e-9:
+            continue
         for component in line.product.bom_components:
-            required = float(component.quantity) * production_required
+            required = float(component.quantity) * effective_material_demand
             material = material_map.setdefault(component.part_id, {
                 "part_id": component.part_id,
                 "sku": component.part.sku,

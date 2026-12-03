@@ -34,7 +34,9 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from .backup import (
     BackupError,
     BackupRestoreError,
+    auto_backup_enabled,
     backup_storage_mode,
+    create_auto_backup_archive,
     create_backup_archive,
     list_backup_archives,
     read_backup_bytes,
@@ -42,7 +44,16 @@ from .backup import (
     restore_backup_archive,
 )
 from .database import SessionLocal, engine, get_db, run_migrations
+from .drafts import (
+    SUPPORTED_ENTRY_TYPES,
+    draft_dict,
+    record_submitted_draft,
+    revert_order_to_draft,
+    submit_draft,
+    undo_draft,
+)
 from .models import (
+    AuthAttempt,
     CustomerCredit,
     DocumentNumberRule,
     ExternalProcessingBatch,
@@ -58,6 +69,7 @@ from .models import (
     ProductionMaterialReservation,
     ProductionRun,
     ProductionSetting,
+    EntryDraft,
     PurchaseCommitment,
     Receivable,
     SalesOrder,
@@ -73,6 +85,8 @@ from .schemas import (
     ChangePasswordPayload,
     CreditSettlementPayload,
     DocumentNumberSettingsPayload,
+    EntryDraftPayload,
+    EntryDraftUpdatePayload,
     ExternalProcessingReturnPayload,
     ExternalProcessingSendPayload,
     LoginPayload,
@@ -104,6 +118,7 @@ from .schemas import (
     UserUpdatePayload,
 )
 from .planning import (
+    WorkingCalendar,
     _recalculate_plan_impl,
     acquire_planner_lock,
     calculate_production_end,
@@ -111,6 +126,18 @@ from .planning import (
     production_demand_summary,
     purchase_requirement_summary,
     recalculate_production_plan,
+)
+from .realtime import (
+    DATA_EPOCH_CONFLICT_CODE,
+    DATA_EPOCH_CONFLICT_MESSAGE,
+    DATA_EPOCH_HEADER,
+    RestoreBusyError,
+    is_restore_request,
+    list_notifications,
+    parse_client_epoch,
+    requires_epoch_check,
+    safe_read_data_epoch,
+    write_gate,
 )
 from .services import (
     RESERVATION_STATUSES,
@@ -141,11 +168,12 @@ from .services import (
 )
 from .auth import (
     EMERGENCY_TOKEN_TTL_SECONDS,
+    MUST_CHANGE_PASSWORD_ALLOWED_PATHS,
     auth_rate_limited,
     authenticated_username,
-    create_captcha,
     create_access_token,
     current_role_for,
+    current_user_state_for,
     emergency_admin_credentials,
     emergency_token_still_valid,
     extract_token,
@@ -157,8 +185,8 @@ from .auth import (
     require_user,
     required_role_for,
     role_allows,
+    should_refresh_token,
     validate_auth_config,
-    verify_captcha,
     verify_token,
 )
 
@@ -208,13 +236,14 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="轻量 ERP API", version="1.0.0", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3333", "http://127.0.0.1:3333", "http://localhost:8000", "http://127.0.0.1:8000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+_is_prod_env = os.getenv("ERP_ENV", "dev").strip().lower() in {"production", "prod"}
+app = FastAPI(
+    title="轻量 ERP API",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url=None if _is_prod_env else "/docs",
+    redoc_url=None if _is_prod_env else "/redoc",
+    openapi_url=None if _is_prod_env else "/openapi.json",
 )
 
 
@@ -241,7 +270,7 @@ async def enforce_rbac(request: Request, call_next):
         return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
     # 每次请求按数据库当前状态校验：停用用户立即踢出，角色以库内当前值为准。
     with SessionLocal() as session:
-        role = current_role_for(payload, session)
+        role, must_change_password = current_user_state_for(payload, session)
     if role is None:
         return JSONResponse(status_code=401, content={"detail": "登录状态无效，请重新登录"})
     # 网关结论下传给 endpoint / 审计：require_admin 等不得再信任 JWT 内旧角色。
@@ -253,28 +282,53 @@ async def enforce_rbac(request: Request, call_next):
     request.state.current_role = role
     request.state.current_user_id = user_id
     request.state.current_username = str(payload.get("username") or "")[:120]
+    if must_change_password and path not in MUST_CHANGE_PASSWORD_ALLOWED_PATHS:
+        _record_write_audit_log(request, 403)
+        return JSONResponse(status_code=403, content={"detail": "首次登录请先修改密码"})
     if not role_allows(role, required):
+        _record_write_audit_log(request, 403)
         return JSONResponse(status_code=403, content={"detail": f"当前角色（{role}）无权执行该操作"})
-    return await call_next(request)
-
-
-app.add_middleware(BaseHTTPMiddleware, dispatch=enforce_rbac)
+    response = await call_next(request)
+    if (
+        response.status_code < 400
+        and user_id > 0
+        and path not in {"/api/version", "/api/events"}
+        and should_refresh_token(payload)
+    ):
+        response.headers["X-Refreshed-Token"] = create_access_token(
+            user_id,
+            str(payload.get("username") or ""),
+            role,
+            str(payload.get("display_name") or ""),
+            token_version=int(payload.get("tv", 0) or 0),
+        )
+    return response
 
 
 class ChangeEventHub:
-    """向当前进程中的浏览器连接广播轻量数据变更事件。"""
+    """向当前进程中的浏览器连接广播轻量数据变更事件，并限制并发连接防耗尽。"""
+
+    MAX_TOTAL_CONNECTIONS = 200
+    MAX_CONNECTIONS_PER_IP = 10
 
     def __init__(self) -> None:
-        self._queues: set[asyncio.Queue[str]] = set()
+        self._queues: dict[asyncio.Queue[str], str] = {}
         self._sequence = 0
 
-    def subscribe(self) -> asyncio.Queue[str]:
+    def subscribe(self, ip: str = "") -> asyncio.Queue[str]:
+        if len(self._queues) >= self.MAX_TOTAL_CONNECTIONS:
+            raise HTTPException(429, "实时通知连接数已达上限，请稍后再试")
+        normalized_ip = (ip or "").strip()[:64]
+        if normalized_ip:
+            per_ip = sum(1 for addr in self._queues.values() if addr == normalized_ip)
+            if per_ip >= self.MAX_CONNECTIONS_PER_IP:
+                raise HTTPException(429, "同一来源实时连接过多，请关闭多余标签页后重试")
         queue: asyncio.Queue[str] = asyncio.Queue(maxsize=20)
-        self._queues.add(queue)
+        self._queues[queue] = normalized_ip
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue[str]) -> None:
-        self._queues.discard(queue)
+        self._queues.pop(queue, None)
 
     def publish(self, *, source: str) -> None:
         # 公开端点只广播“有变化”信号，不携带 path/method 等业务信息。
@@ -299,44 +353,128 @@ class ChangeEventHub:
 change_events = ChangeEventHub()
 
 
-@app.middleware("http")
-async def broadcast_successful_writes(request: Request, call_next):
-    response = None
-    error = None
-    try:
-        response = await call_next(request)
-    except Exception as caught:
-        error = caught
+def should_auto_backup(path: str) -> bool:
+    if not auto_backup_enabled():
+        return False
+    if not path.startswith("/api/"):
+        return False
+    if path.startswith(("/api/backups", "/api/operation-logs", "/api/v1/auth/")):
+        return False
+    if path.startswith("/api/drafts") and not path.endswith(("/submit", "/undo")):
+        return False
+    if path == "/api/v1/users/me/navigation":
+        return False
+    return True
+
+
+def _record_write_audit_log(request: Request, status_code: int) -> None:
     is_write = request.method in {"POST", "PUT", "PATCH", "DELETE"}
     is_business_api = request.url.path.startswith("/api/")
     is_log_api = request.url.path.startswith("/api/operation-logs")
-    is_login = request.url.path == "/api/v1/auth/login"
+    if not (is_write and is_business_api and not is_log_api):
+        return
+    action = operation_action(request.url.path, request.method)
+    target = str(getattr(request.state, "audit_target", request.url.path))[:255]
+    summary = str(getattr(
+        request.state,
+        "audit_summary",
+        f"{action}：{target}",
+    ))[:500]
+    try:
+        with SessionLocal() as audit_db:
+            audit_db.add(OperationLog(
+                username=authenticated_username(request),
+                action=action,
+                target=target,
+                method=request.method,
+                path=request.url.path[:255],
+                ip_address=client_ip(request)[:64],
+                status="SUCCESS" if status_code < 400 else "FAILED",
+                detail=str(getattr(request.state, "audit_detail", f"HTTP {status_code}")),
+                business_summary=summary,
+            ))
+            audit_db.commit()
+            if status_code < 400 and should_auto_backup(request.url.path):
+                try:
+                    create_auto_backup_archive(audit_db, summary)
+                except Exception as backup_error:
+                    logging.getLogger("uvicorn.error").warning("自动创建操作备份失败: %s", backup_error)
+    except Exception as audit_error:
+        logging.getLogger("uvicorn.error").warning("记录操作日志失败: %s", audit_error)
+
+
+def _current_data_epoch() -> int | None:
+    try:
+        with SessionLocal() as epoch_db:
+            return safe_read_data_epoch(epoch_db)
+    except Exception:
+        return None
+
+
+async def broadcast_successful_writes(request: Request, call_next):
+    path = request.url.path
+    method = request.method
+    is_write = method in {"POST", "PUT", "PATCH", "DELETE"}
+    is_business_api = path.startswith("/api/")
+    is_log_api = path.startswith("/api/operation-logs")
+    is_login = path == "/api/v1/auth/login"
+    is_restore = is_restore_request(path, method)
+    needs_epoch = requires_epoch_check(path, method)
+
+    response = None
+    error = None
+    epoch_blocked = False
+    try:
+        if is_restore:
+            try:
+                async with write_gate.restore(timeout=60.0):
+                    response = await call_next(request)
+            except RestoreBusyError:
+                response = JSONResponse(
+                    status_code=503,
+                    content={"detail": "当前有其他用户正在提交数据，请稍后再试"},
+                )
+        elif needs_epoch:
+            async with write_gate.writer():
+                client_epoch = parse_client_epoch(request.headers.get(DATA_EPOCH_HEADER))
+                if client_epoch is not None:
+                    current_epoch = _current_data_epoch()
+                    if current_epoch is not None and client_epoch != current_epoch:
+                        request.state.audit_detail = (
+                            f"HTTP 409; code={DATA_EPOCH_CONFLICT_CODE}; "
+                            f"client_epoch={client_epoch}; server_epoch={current_epoch}"
+                        )
+                        request.state.audit_summary = "管理员已执行全局回退，拦截过期页面提交"
+                        response = JSONResponse(
+                            status_code=409,
+                            content={
+                                "detail": {
+                                    "code": DATA_EPOCH_CONFLICT_CODE,
+                                    "message": DATA_EPOCH_CONFLICT_MESSAGE,
+                                    "current_epoch": current_epoch,
+                                    "client_epoch": client_epoch,
+                                }
+                            },
+                            headers={DATA_EPOCH_HEADER: str(current_epoch)},
+                        )
+                        epoch_blocked = True
+                if not epoch_blocked:
+                    response = await call_next(request)
+        else:
+            response = await call_next(request)
+    except Exception as caught:
+        error = caught
+
     if is_write and is_business_api and not is_log_api:
         status_code = response.status_code if response else 500
-        try:
-            with SessionLocal() as audit_db:
-                action = operation_action(request.url.path, request.method)
-                target = str(getattr(request.state, "audit_target", request.url.path))[:255]
-                audit_db.add(OperationLog(
-                    username=authenticated_username(request),
-                    action=action,
-                    target=target,
-                    method=request.method,
-                    path=request.url.path[:255],
-                    ip_address=client_ip(request)[:64],
-                    status="SUCCESS" if status_code < 400 else "FAILED",
-                    detail=str(getattr(request.state, "audit_detail", f"HTTP {status_code}")),
-                    business_summary=str(getattr(
-                        request.state,
-                        "audit_summary",
-                        f"{action}：{target}",
-                    ))[:500],
-                ))
-                audit_db.commit()
-        except Exception as audit_error:
-            logging.getLogger("uvicorn.error").warning("记录操作日志失败: %s", audit_error)
+        _record_write_audit_log(request, status_code)
         if status_code < 400 and not is_login:
             change_events.publish(source=request.headers.get("x-erp-client-id", ""))
+    if response is not None and is_business_api and path not in {"/api/events", "/api/health"}:
+        if DATA_EPOCH_HEADER not in response.headers:
+            epoch_val = _current_data_epoch()
+            if epoch_val is not None:
+                response.headers[DATA_EPOCH_HEADER] = str(epoch_val)
     if error:
         raise error
     return response
@@ -345,6 +483,16 @@ async def broadcast_successful_writes(request: Request, call_next):
 def operation_action(path: str, method: str) -> str:
     if path == "/api/v1/auth/login":
         return "登录"
+    if path == "/api/v1/auth/change-password":
+        return "修改密码"
+    if path == "/api/v1/users/me/navigation":
+        return "保存导航偏好"
+    if path.startswith("/api/drafts"):
+        if path.endswith("/submit"):
+            return "提交草稿"
+        if path.endswith("/undo"):
+            return "撤回至草稿"
+        return {"POST": "保存草稿", "PUT": "编辑草稿", "DELETE": "删除草稿"}.get(method, "草稿操作")
     if path == "/api/stock/inbound":
         return "物料入库"
     if path == "/api/stock/outbound":
@@ -356,6 +504,8 @@ def operation_action(path: str, method: str) -> str:
     if path.startswith("/api/orders"):
         if path.endswith("/confirm"):
             return "确认客单"
+        if path.endswith("/revert-draft"):
+            return "撤回客单至草稿"
         if path.endswith("/prepare"):
             return "客单备货"
         if path.endswith("/receive-materials"):
@@ -366,7 +516,7 @@ def operation_action(path: str, method: str) -> str:
             return "客单退货"
         if path.endswith("/cancel"):
             return "取消客单"
-        return "新建客单"
+        return "编辑客单" if method == "PUT" else "新建客单"
     if path.startswith("/api/external-processing"):
         return "外协回厂" if path.endswith("/return") else "外协送出"
     if path.startswith("/api/parts"):
@@ -397,6 +547,10 @@ def operation_action(path: str, method: str) -> str:
         return "修改生产设置"
     if path.startswith("/api/system/print-settings"):
         return "修改打印设置"
+    if path.startswith("/api/system/document-numbering"):
+        return "修改单据编号规则"
+    if path.startswith("/api/system/calendar/exceptions"):
+        return "维护生产日历"
     if path.startswith("/api/finance"):
         if path.endswith("/allocate"):
             return "应收核销"
@@ -423,6 +577,7 @@ def operation_logs(
     start_date: date | None = None,
     end_date: date | None = None,
     limit: int = Query(200, ge=1, le=1000),
+    request: Request = None,
     db: Session = Depends(get_db),
 ):
     query = select(OperationLog)
@@ -447,7 +602,12 @@ def operation_logs(
     rows = db.scalars(
         query.order_by(OperationLog.created_at.desc(), OperationLog.id.desc()).limit(limit)
     ).all()
-    return [operation_log_dict(row) for row in rows]
+    is_admin = getattr(getattr(request, "state", None), "current_role", None) == "ADMIN"
+    items = [operation_log_dict(row) for row in rows]
+    if not is_admin:
+        for item in items:
+            item["ip_address"] = ""
+    return items
 
 
 @app.get("/api/operation-logs/actions")
@@ -570,8 +730,9 @@ def health():
 
 @app.get("/api/events")
 async def data_change_events(request: Request):
+    queue = change_events.subscribe(client_ip(request))
+
     async def stream():
-        queue = change_events.subscribe()
         try:
             yield "retry: 3000\n\n"
             while not await request.is_disconnected():
@@ -595,11 +756,32 @@ async def data_change_events(request: Request):
 
 @app.get("/api/version")
 def data_version(db: Session = Depends(get_db)):
-    """轮询式实时刷新信号（Serverless 下替代 SSE）：返回操作日志最大序号。"""
+    """轮询式实时刷新信号（Serverless 下替代 SSE）：返回操作日志最大序号与数据纪元。"""
     from sqlalchemy import func as _func
 
     version = db.scalar(select(_func.max(OperationLog.id))) or 0
-    return {"version": int(version)}
+    return {"version": int(version), "epoch": safe_read_data_epoch(db) or 0}
+
+
+@app.get("/api/notifications")
+def list_realtime_notifications(
+    after_id: int = Query(0, ge=0),
+    limit: int = Query(30, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    return list_notifications(db, after_id=after_id, limit=limit)
+
+
+REGISTER_MAX_SUCCESS_PER_HOUR = 5
+
+
+def _public_register_allowed() -> bool:
+    return os.getenv("ERP_ALLOW_PUBLIC_REGISTER", "1").strip().lower() not in {"0", "false", "no"}
+
+
+def _default_register_role() -> str:
+    configured = os.getenv("ERP_DEFAULT_REGISTER_ROLE", "OPERATOR").strip().upper()
+    return "VIEWER" if configured == "VIEWER" else "OPERATOR"
 
 
 @app.get("/api/v1/auth/status")
@@ -608,34 +790,41 @@ def auth_status(db: Session = Depends(get_db)):
     from sqlalchemy import func as _func
 
     count = db.scalar(select(_func.count()).select_from(User)) or 0
-    return {"code": 0, "data": {"initialized": count > 0, "registration_open": True}, "message": "success"}
-
-
-@app.get("/api/v1/auth/captcha")
-def auth_captcha(request: Request):
-    if looks_like_bot(request):
-        raise HTTPException(403, "请求被拒绝")
-    return {"code": 0, "data": create_captcha(), "message": "success"}
+    return {
+        "code": 0,
+        "data": {
+            "initialized": count > 0,
+            "registration_open": (count == 0) or _public_register_allowed(),
+        },
+        "message": "success",
+    }
 
 
 @app.post("/api/v1/auth/register", status_code=201)
 def register(payload: RegisterPayload, request: Request, db: Session = Depends(get_db)):
-    """公开注册：第一个用户自动成为管理员，后续用户默认为普通用户（OPERATOR）。
+    """公开注册：第一个用户自动成为管理员，后续用户默认角色由配置决定。
 
-    防机器人：蜜罐字段、算术验证码、按 IP 失败限流、扫描器 UA 拒绝。
+    防机器人与滥用：蜜罐字段、扫描器 UA 拒绝、同 IP 成功注册频控与开放开关控制。
     """
-    ip = client_ip(request)
     if looks_like_bot(request) or payload.website.strip():
-        record_auth_attempt(db, ip, "register", payload.username, False)
         raise HTTPException(403, "请求被拒绝")
-    if auth_rate_limited(db, ip, "register"):
-        raise HTTPException(429, "尝试次数过多，请稍后再试")
-    if not verify_captcha(payload.captcha_token, payload.captcha_answer):
-        record_auth_attempt(db, ip, "register", payload.username, False)
-        raise HTTPException(400, "验证码不正确或已过期，请刷新后重试")
     if not password_strength_ok(payload.password):
-        record_auth_attempt(db, ip, "register", payload.username, False)
         raise HTTPException(400, "密码强度不足：需 8 位以上且同时包含字母与数字")
+    ip = client_ip(request)[:64]
+    since_hour = datetime.now() - timedelta(hours=1)
+    recent_success = db.scalar(
+        select(func.count())
+        .select_from(AuthAttempt)
+        .where(
+            AuthAttempt.ip_address == ip,
+            AuthAttempt.action == "register",
+            AuthAttempt.success.is_(True),
+            AuthAttempt.created_at >= since_hour,
+        )
+    ) or 0
+    if int(recent_success) >= REGISTER_MAX_SUCCESS_PER_HOUR:
+        raise HTTPException(429, "同一来源注册账号过于频繁，请稍后再试")
+
     username = payload.username.strip()
     # MySQL 下用命名锁串行化“首个用户”判定，避免并发注册同时成为管理员。
     locked = False
@@ -645,10 +834,11 @@ def register(payload: RegisterPayload, request: Request, db: Session = Depends(g
         from sqlalchemy import func as _func
 
         count = db.scalar(select(_func.count()).select_from(User)) or 0
-        role = "ADMIN" if count == 0 else "OPERATOR"
+        if count > 0 and not _public_register_allowed():
+            raise HTTPException(403, "公开注册已关闭，请联系管理员创建账号")
+        role = "ADMIN" if count == 0 else _default_register_role()
         existing = db.scalar(select(User.id).where(User.username == username))
         if existing:
-            record_auth_attempt(db, ip, "register", username, False)
             raise HTTPException(409, "用户名已被注册")
         user = User(
             username=username,
@@ -663,15 +853,20 @@ def register(payload: RegisterPayload, request: Request, db: Session = Depends(g
             db.commit()
         except IntegrityError:
             db.rollback()
-            record_auth_attempt(db, ip, "register", username, False)
             raise HTTPException(409, "用户名已被注册")
         db.refresh(user)
     finally:
         if locked:
             db.execute(text("SELECT RELEASE_LOCK('erp_register')"))
             db.commit()
-    record_auth_attempt(db, ip, "register", username, True)
-    token = create_access_token(user.id, user.username, user.role, user.display_name or user.username)
+    record_auth_attempt(db, ip, "register", user.username, True)
+    token = create_access_token(
+        user.id,
+        user.username,
+        user.role,
+        user.display_name or user.username,
+        token_version=int(user.token_version or 0),
+    )
     return {"code": 0, "data": {"token": token, "username": user.username, "display_name": user.display_name, "role": user.role, "is_first_admin": role == "ADMIN"}, "message": "success"}
 
 
@@ -692,7 +887,14 @@ def login(payload: LoginPayload, request: Request, db: Session = Depends(get_db)
         if not password_strength_ok(payload.password) and not user.must_change_password:
             user.must_change_password = True
             db.commit()
-        token = create_access_token(user.id, user.username, user.role, user.display_name or user.username)
+        record_auth_attempt(db, ip, "login", user.username, True)
+        token = create_access_token(
+            user.id,
+            user.username,
+            user.role,
+            user.display_name or user.username,
+            token_version=int(user.token_version or 0),
+        )
         return {"code": 0, "data": {"token": token, "username": user.username, "display_name": user.display_name or user.username, "role": user.role, "must_change_password": bool(user.must_change_password)}, "message": "success"}
     # Break-glass 应急管理员：默认关闭，仅显式开启且凭据满足强度要求时可用，登录留独立审计记录。
     credentials = emergency_admin_credentials()
@@ -708,6 +910,7 @@ def login(payload: LoginPayload, request: Request, db: Session = Depends(get_db)
             detail="Break-glass 应急管理员通过环境变量凭据登录",
         ))
         db.commit()
+        record_auth_attempt(db, ip, "login", credentials[0], True)
         # 应急令牌只活 2 小时；网关会在每次请求时确认开关仍然开启。
         token = create_access_token(0, credentials[0], "ADMIN", "应急管理员", ttl_seconds=EMERGENCY_TOKEN_TTL_SECONDS)
         return {"code": 0, "data": {"token": token, "username": credentials[0], "display_name": "应急管理员", "role": "ADMIN"}, "message": "success"}
@@ -723,7 +926,7 @@ def change_password(payload: ChangePasswordPayload, request: Request, db: Sessio
     if user_id <= 0:
         raise HTTPException(403, "应急管理员请通过环境变量配置凭据，不支持在线改密")
     user = db.get(User, user_id)
-    if not user:
+    if not user or not user.active:
         raise HTTPException(401, "登录状态无效，请重新登录")
     if not verify_password(payload.old_password, user.password_hash):
         raise HTTPException(400, "原密码错误")
@@ -733,12 +936,23 @@ def change_password(payload: ChangePasswordPayload, request: Request, db: Sessio
         raise HTTPException(400, "新密码不能与原密码相同")
     user.password_hash = hash_password(payload.new_password)
     user.must_change_password = False
+    user.token_version = int(user.token_version or 0) + 1
     db.commit()
+    new_token = create_access_token(
+        user.id,
+        user.username,
+        user.role,
+        user.display_name or user.username,
+        token_version=int(user.token_version or 0),
+    )
     state = getattr(request, "state", None)
     if state is not None:
         state.audit_target = user.username
-        state.audit_summary = "用户修改自身登录密码"
-    return {"code": 0, "data": {"ok": True}, "message": "success"}
+        state.audit_summary = "用户修改自身登录密码并使旧会话失效"
+    return JSONResponse(
+        content={"code": 0, "data": {"ok": True, "token": new_token}, "message": "success"},
+        headers={"X-Refreshed-Token": new_token},
+    )
 
 
 def navigation_config_dict(user: User) -> dict:
@@ -1023,6 +1237,7 @@ def products(
 
 
 def save_product(db: Session, payload: ProductPayload, product: InventoryItem | None = None) -> InventoryItem:
+    acquire_planner_lock(db)
     ensure_sku_available(db, payload.sku, product.id if product else None)
     if (
         product
@@ -1315,7 +1530,18 @@ def update_print_settings(
     row.print_height_mm = round(payload.height_mm, 1)
     row.print_header_mode = payload.header_mode
     row.print_company_name = payload.company_name.strip()
-    row.print_logo = payload.logo if payload.logo.startswith("data:image/") else ""
+    logo_value = payload.logo.strip()
+    if logo_value:
+        allowed_prefixes = (
+            "data:image/png;base64,",
+            "data:image/jpeg;base64,",
+            "data:image/jpg;base64,",
+            "data:image/webp;base64,",
+            "data:image/gif;base64,",
+        )
+        if not logo_value.lower().startswith(allowed_prefixes):
+            raise HTTPException(400, "仅支持 PNG/JPEG/WebP/GIF 格式的图片 Logo")
+    row.print_logo = logo_value
     db.commit()
     db.refresh(row)
     return print_settings_dict(row)
@@ -1343,8 +1569,12 @@ def list_calendar_exceptions(db: Session = Depends(get_db)):
 @app.post("/api/system/calendar/exceptions", status_code=201)
 def create_calendar_exception(
     payload: CalendarExceptionPayload,
+    request: Request = None,
     db: Session = Depends(get_db),
 ):
+    if request is not None:
+        require_admin(request)
+    acquire_planner_lock(db)
     existing = db.scalar(
         select(ProductionCalendarException)
         .where(ProductionCalendarException.exception_date == payload.exception_date)
@@ -1366,7 +1596,14 @@ def create_calendar_exception(
 
 
 @app.delete("/api/system/calendar/exceptions/{exception_id}")
-def delete_calendar_exception(exception_id: int, db: Session = Depends(get_db)):
+def delete_calendar_exception(
+    exception_id: int,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
+    if request is not None:
+        require_admin(request)
+    acquire_planner_lock(db)
     row = db.get(ProductionCalendarException, exception_id)
     if not row:
         raise HTTPException(404, "日历例外不存在")
@@ -1383,8 +1620,10 @@ def production_runs(status: str | None = None, db: Session = Depends(get_db)):
 
 
 @app.post("/api/production/plan/recalculate")
-def recalculate_plan(db: Session = Depends(get_db)):
+def recalculate_plan(request: Request = None, db: Session = Depends(get_db)):
     """系统维护用；正常业务写入会自动重算。"""
+    if request is not None:
+        require_admin(request)
     acquire_planner_lock(db)
     result = recalculate_production_plan(db)
     db.commit()
@@ -1397,6 +1636,7 @@ def create_manual_production_run(
     db: Session = Depends(get_db),
 ):
     """创建独立于客单缺口的补库存生产计划。"""
+    acquire_planner_lock(db)
     product = lock_active_item(db, payload.product_id, "PRODUCT")
     daily_capacity = int(product.daily_capacity or 0)
     if daily_capacity <= 0:
@@ -1415,6 +1655,8 @@ def create_manual_production_run(
         planned_start = datetime.now().replace(second=0, microsecond=0)
     elif payload.planned_start_date < today:
         raise HTTPException(400, "计划开始日期不能早于今天")
+    calendar = WorkingCalendar(db)
+    planned_start = calendar.snap_to_working(planned_start)
     # 自主补库存与自动排产使用同一生产日历结束时间算法。
     planned_end = max(
         calculate_production_end(db, planned_start, payload.planned_quantity, daily_capacity),
@@ -1449,9 +1691,6 @@ def create_manual_production_run(
     if mold_slot is None:
         raise HTTPException(409, "该产品在所选日期没有可用模具")
 
-    # 先刷新订单缺口，再把自主计划优先覆盖交期最近的缺口；
-    # 超出订单需求的产量在完工后自然进入自由库存。
-    recalculate_production_plan(db)
     run = ProductionRun(
         run_no=serial("PR", db),
         product_id=product.id,
@@ -1470,41 +1709,8 @@ def create_manual_production_run(
     )
     db.add(run)
     db.flush()
-
-    remaining = payload.planned_quantity
-    sequence = 1
-    order_lines = db.scalars(
-        select(SalesOrderItem)
-        .join(SalesOrder, SalesOrder.id == SalesOrderItem.order_id)
-        .where(
-            SalesOrder.status.in_(RESERVATION_STATUSES),
-            SalesOrderItem.product_id == product.id,
-            SalesOrderItem.production_required_quantity > 0,
-        )
-        .order_by(
-            SalesOrder.required_date,
-            SalesOrder.order_date,
-            SalesOrder.id,
-            SalesOrderItem.id,
-        )
-    ).all()
-    for line in order_lines:
-        quantity = min(int(line.production_required_quantity or 0), remaining)
-        if quantity <= 0:
-            continue
-        db.add(ProductionAllocation(
-            production_run_id=run.id,
-            order_item_id=line.id,
-            quantity=quantity,
-            sequence=sequence,
-            estimated_completion_at=planned_end,
-        ))
-        remaining -= quantity
-        sequence += 1
-        if remaining <= 0:
-            break
-    db.flush()
-    _recalculate_plan_impl(db, datetime.now(), skip_rebuild_auto=True)
+    # 全量重算：自动把新建固定补库批次纳入 fixed_runs 并清理旧的未锁定自动批次，避免翻倍排产。
+    recalculate_production_plan(db)
     db.commit()
     return next(row for row in list_production_runs(db) if row["id"] == run.id)
 
@@ -1515,6 +1721,7 @@ def update_production_run_status(
     payload: ProductionRunStatusPayload,
     db: Session = Depends(get_db),
 ):
+    acquire_planner_lock(db)
     run = db.scalar(
         select(ProductionRun)
         .where(ProductionRun.id == run_id)
@@ -1702,6 +1909,7 @@ def create_purchase_commitment(
     payload: PurchaseCommitmentPayload,
     db: Session = Depends(get_db),
 ):
+    acquire_planner_lock(db)
     part = lock_active_item(db, payload.part_id, "PART")
     commitment = PurchaseCommitment(
         part_id=part.id,
@@ -1725,7 +1933,9 @@ def update_purchase_commitment_status(
     commitment_id: int,
     payload: PurchaseCommitmentStatusPayload,
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
+    acquire_planner_lock(db)
     commitment = db.scalar(
         select(PurchaseCommitment)
         .where(PurchaseCommitment.id == commitment_id)
@@ -1743,15 +1953,42 @@ def update_purchase_commitment_status(
             f"采购记录当前状态为 {commitment.status}，不能变更为 {payload.status}；"
             "ARRIVED 和 CANCELLED 为终态",
         )
+    if payload.status == "ARRIVED" and payload.receive_stock:
+        part = lock_active_item(db, commitment.part_id, "PART")
+        unit_cost = payload.unit_cost if payload.unit_cost is not None else float(part.cost_price or 0)
+        tx = create_transaction(
+            db,
+            "PURCHASE_IN",
+            [(part, float(commitment.quantity), unit_cost)],
+            commitment.notes or f"采购到货 #{commitment.id} 自动入库",
+            occurred_at=datetime.now(),
+            counterparty_name=commitment.supplier_text,
+        )
+        commitment.related_transaction_id = tx.id
     commitment.status = payload.status
     db.flush()
     recalculate_production_plan(db)
+    if payload.status == "ARRIVED":
+        record_submitted_draft(
+            db,
+            request=request,
+            entry_type="PURCHASE_ARRIVAL",
+            title=f"采购到货 #{commitment.id}（{commitment.part.name if commitment.part else ''}）",
+            payload={"commitment_id": commitment.id, **payload.model_dump(mode="json")},
+            target_entity_type="PurchaseCommitment",
+            target_entity_id=commitment.id,
+            undo_snapshot={
+                "commitment_id": commitment.id,
+                "related_transaction_id": commitment.related_transaction_id,
+            },
+        )
     db.commit()
     return purchase_commitment_dict(commitment)
 
 
 @app.delete("/api/purchase/commitments/{commitment_id}")
 def delete_purchase_commitment(commitment_id: int, db: Session = Depends(get_db)):
+    acquire_planner_lock(db)
     commitment = db.get(PurchaseCommitment, commitment_id)
     if not commitment:
         raise HTTPException(404, "采购到货记录不存在")
@@ -1768,6 +2005,7 @@ def complete_production_run(
     run_id: int,
     payload: ProductionCompletionPayload,
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
     acquire_planner_lock(db)
     query = (
@@ -1799,6 +2037,19 @@ def complete_production_run(
     total_consumed = qualified + scrap
     occurred_at = datetime.combine(payload.completion_date, time.min)
     direct_planned_completion = run.status == "PLANNED"
+    prev_run_status = run.status
+    prev_run_allocs = [
+        {
+            "order_item_id": a.order_item_id,
+            "quantity": int(a.quantity),
+            "sequence": int(a.sequence),
+            "estimated_completion_at": a.estimated_completion_at.isoformat() if a.estimated_completion_at else None,
+        }
+        for a in run.allocations
+    ]
+    existing_run_tx_ids = set(
+        db.scalars(select(StockTransaction.id).where(StockTransaction.related_production_run_id == run.id)).all()
+    )
     consumption_tx = db.scalar(
         select(StockTransaction)
         .where(
@@ -1830,8 +2081,8 @@ def complete_production_run(
         )
     elif total_consumed != int(run.planned_quantity):
         variance = total_consumed - int(run.planned_quantity)
-        # 补领/退料都按本批次领料时点的成本快照计价，不用完工时点的移动平均。
-        issue_costs = production_run_issue_unit_costs(db, run.id)
+        # 少产退料按本批次领料时点成本快照计价；超产补领从仓库实时扣料，按当前仓库均价计价。
+        issue_costs = production_run_issue_unit_costs(db, run.id) if variance < 0 else {}
         create_transaction(
             db,
             "PRODUCTION_OUT" if variance > 0 else "PRODUCTION_RETURN",
@@ -1839,7 +2090,11 @@ def complete_production_run(
                 (
                     component.part,
                     -float(component.quantity) * variance,
-                    issue_costs.get(component.part_id, component.part.cost_price) or component.part.cost_price,
+                    (
+                        component.part.cost_price
+                        if variance > 0
+                        else (issue_costs.get(component.part_id, component.part.cost_price) or component.part.cost_price)
+                    ),
                 )
                 for component in run.product.bom_components
             ],
@@ -1897,6 +2152,31 @@ def complete_production_run(
     if not external_required:
         rebalance_product_reservations(db, {run.product_id})
     plan = recalculate_production_plan(db)
+    db.flush()
+    created_run_tx_ids = [
+        int(tx_id)
+        for tx_id in db.scalars(
+            select(StockTransaction.id)
+            .where(StockTransaction.related_production_run_id == run.id)
+            .order_by(StockTransaction.id.desc())
+        ).all()
+        if tx_id not in existing_run_tx_ids
+    ]
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="PRODUCTION_COMPLETE",
+        title=f"生产完工 {run.run_no}（{run.product.name}）",
+        payload={"run_id": run.id, **payload.model_dump(mode="json")},
+        target_entity_type="ProductionRun",
+        target_entity_id=run.id,
+        undo_snapshot={
+            "run_id": run.id,
+            "created_transaction_ids": created_run_tx_ids,
+            "prev_status": prev_run_status,
+            "prev_allocations": prev_run_allocs,
+        },
+    )
     db.commit()
     return {
         "transaction_id": inbound_tx.id,
@@ -1925,7 +2205,11 @@ def external_batch_dict(batch: ExternalProcessingBatch) -> dict:
         "supplier": batch.supplier,
         "quantity": batch.quantity,
         "returned_quantity": batch.returned_quantity,
-        "remaining_quantity": max(batch.quantity - batch.returned_quantity, 0),
+        "scrap_quantity": int(getattr(batch, "scrap_quantity", 0) or 0),
+        "remaining_quantity": max(
+            batch.quantity - batch.returned_quantity - int(getattr(batch, "scrap_quantity", 0) or 0),
+            0,
+        ),
         "status": batch.status,
         "notes": batch.notes,
         "sent_at": batch.sent_at.isoformat(),
@@ -1961,13 +2245,28 @@ def external_processing(db: Session = Depends(get_db)):
 def send_external_processing(
     payload: ExternalProcessingSendPayload,
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
-    product = db.get(InventoryItem, payload.product_id)
-    if not product or product.kind != "PRODUCT" or not product.active:
-        raise HTTPException(404, "产品不存在")
+    acquire_planner_lock(db)
+    product = lock_active_item(db, payload.product_id, "PRODUCT")
     if not product.requires_external_processing or not product.external_process_name:
         raise HTTPException(409, "该产品未配置外协工序")
+    if int(product.semi_finished_qty or 0) < payload.quantity:
+        raise HTTPException(
+            409,
+            f"{product.name} 半成品不足，当前 {int(product.semi_finished_qty or 0)} {product.unit}",
+        )
     occurred_at = datetime.combine(payload.occurred_date, time.min)
+    lead_days = int(payload.lead_days or 0)
+    if lead_days <= 0:
+        lead_days = int(product.default_external_lead_days or 0)
+    # 优先级：明确填写预计回厂时间 > 本次加工天数 > 产品默认周期。
+    if payload.expected_return_at is not None:
+        expected_return_at = payload.expected_return_at
+        if expected_return_at.tzinfo is not None:
+            expected_return_at = expected_return_at.astimezone().replace(tzinfo=None)
+    else:
+        expected_return_at = occurred_at + timedelta(days=lead_days) if lead_days > 0 else None
     # 快照本批次送出时的半成品单位材料成本，回厂时直接使用，不受后续生产影响。
     semi_unit_snapshot = latest_semi_finished_unit_cost(db, product.id, product.cost_price)
     outbound_tx = create_transaction(
@@ -1979,21 +2278,8 @@ def send_external_processing(
         counterparty_name=payload.supplier,
         apply_inventory=False,
     )
-    if int(product.semi_finished_qty or 0) < payload.quantity:
-        raise HTTPException(
-            409,
-            f"{product.name} 半成品不足，当前 {int(product.semi_finished_qty or 0)} {product.unit}",
-        )
     product.semi_finished_qty = int(product.semi_finished_qty or 0) - payload.quantity
     product.processing_qty = int(product.processing_qty or 0) + payload.quantity
-    lead_days = int(payload.lead_days or 0)
-    if lead_days <= 0:
-        lead_days = int(product.default_external_lead_days or 0)
-    # 优先级：明确填写预计回厂时间 > 本次加工天数 > 产品默认周期。
-    if payload.expected_return_at is not None:
-        expected_return_at = payload.expected_return_at
-    else:
-        expected_return_at = occurred_at + timedelta(days=lead_days) if lead_days > 0 else None
     batch = ExternalProcessingBatch(
         batch_no=serial("EP", db),
         product_id=product.id,
@@ -2007,6 +2293,19 @@ def send_external_processing(
         processing_cost=round(float(payload.processing_cost or 0), 2),
     )
     db.add(batch)
+    db.flush()
+    recalculate_production_plan(db)
+    db.flush()
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="EXTERNAL_SEND",
+        title=f"外协送出 {batch.batch_no}（{product.name}）",
+        payload=payload.model_dump(mode="json"),
+        target_entity_type="ExternalProcessingBatch",
+        target_entity_id=batch.id,
+        undo_snapshot={"batch_id": batch.id},
+    )
     db.commit()
     db.refresh(batch)
     batch.product = product
@@ -2018,6 +2317,7 @@ def return_external_processing(
     batch_id: int,
     payload: ExternalProcessingReturnPayload,
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
     acquire_planner_lock(db)
     query = (
@@ -2030,40 +2330,74 @@ def return_external_processing(
     batch = db.scalar(query)
     if not batch:
         raise HTTPException(404, "外协批次不存在")
-    remaining = max(batch.quantity - batch.returned_quantity, 0)
-    if payload.quantity > remaining:
-        raise HTTPException(409, f"本批次最多还能回厂 {remaining} {batch.product.unit}")
-    occurred_at = datetime.combine(payload.occurred_date, time.min)
-    # 回厂成品成本 = 本批次送出时的半成品材料成本快照 + 本批次外协费用按比例分摊。
-    # 使用批次自己的 PROCESS_OUT line.unit_cost，而不是全局最近半成品入库成本。
-    outbound_line = db.scalar(
-        select(StockTransactionItem)
-        .where(StockTransactionItem.transaction_id == batch.outbound_transaction_id)
-        .limit(1)
-    )
-    semi_unit_cost = float(outbound_line.unit_cost) if outbound_line and outbound_line.unit_cost is not None else float(batch.product.cost_price)
-    per_unit_processing = float(batch.processing_cost or 0) / max(int(batch.quantity), 1)
-    return_unit_cost = round(semi_unit_cost + per_unit_processing, 2)
-    inbound_tx = create_transaction(
-        db,
-        "PROCESS_RETURN_IN",
-        [(batch.product, payload.quantity, return_unit_cost)],
-        payload.notes or f"{batch.process_name_snapshot}外协回厂",
-        occurred_at=occurred_at,
-        counterparty_name=batch.supplier,
-    )
-    if int(batch.product.processing_qty or 0) < payload.quantity:
+    lock_active_item(db, batch.product_id, "PRODUCT")
+    good_qty = int(payload.quantity or 0)
+    scrap_qty = int(payload.scrap_quantity or 0)
+    total_settled = good_qty + scrap_qty
+    remaining = max(batch.quantity - batch.returned_quantity - int(batch.scrap_quantity or 0), 0)
+    if total_settled > remaining:
+        raise HTTPException(409, f"本批次最多还能处理 {remaining} {batch.product.unit}")
+    if int(batch.product.processing_qty or 0) < total_settled:
         raise HTTPException(409, "产品外协在途数量异常，请刷新后重试")
-    batch.product.processing_qty = int(batch.product.processing_qty or 0) - payload.quantity
-    batch.returned_quantity += payload.quantity
-    batch.status = "RETURNED" if batch.returned_quantity >= batch.quantity else "PARTIALLY_RETURNED"
+    occurred_at = datetime.combine(payload.occurred_date, time.min)
+    inbound_tx = None
+    if good_qty > 0:
+        outbound_line = db.scalar(
+            select(StockTransactionItem)
+            .where(StockTransactionItem.transaction_id == batch.outbound_transaction_id)
+            .limit(1)
+        )
+        semi_unit_cost = (
+            float(outbound_line.unit_cost)
+            if outbound_line and outbound_line.unit_cost is not None
+            else float(batch.product.cost_price)
+        )
+        per_unit_processing = float(batch.processing_cost or 0) / max(int(batch.quantity), 1)
+        # 本次损耗的材料与外协加工费由本次合格回厂成品吸收。
+        return_unit_cost = round((total_settled * (semi_unit_cost + per_unit_processing)) / good_qty, 2)
+        inbound_tx = create_transaction(
+            db,
+            "PROCESS_RETURN_IN",
+            [(batch.product, good_qty, return_unit_cost)],
+            payload.notes or f"{batch.process_name_snapshot}外协回厂",
+            occurred_at=occurred_at,
+            counterparty_name=batch.supplier,
+        )
+    prev_status = batch.status
+    prev_returned_at = batch.returned_at.isoformat() if batch.returned_at else None
+    batch.product.processing_qty = int(batch.product.processing_qty or 0) - total_settled
+    batch.returned_quantity += good_qty
+    batch.scrap_quantity = int(batch.scrap_quantity or 0) + scrap_qty
+    batch.status = (
+        "RETURNED"
+        if (batch.returned_quantity + int(batch.scrap_quantity or 0)) >= batch.quantity
+        else "PARTIALLY_RETURNED"
+    )
     batch.returned_at = occurred_at
-    rebalance_product_reservations(db, {batch.product_id})
+    if good_qty > 0:
+        rebalance_product_reservations(db, {batch.product_id})
     plan = recalculate_production_plan(db)
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="EXTERNAL_RETURN",
+        title=f"外协回厂 {batch.batch_no}（合格 {good_qty}/损耗 {scrap_qty}）",
+        payload={"batch_id": batch.id, **payload.model_dump(mode="json")},
+        target_entity_type="ExternalProcessingBatch",
+        target_entity_id=batch.id,
+        undo_snapshot={
+            "batch_id": batch.id,
+            "good_qty": good_qty,
+            "scrap_qty": scrap_qty,
+            "transaction_id": inbound_tx.id if inbound_tx else None,
+            "prev_status": prev_status,
+            "prev_returned_at": prev_returned_at,
+        },
+    )
     db.commit()
     return {
         "batch": external_batch_dict(batch),
-        "transaction_id": inbound_tx.id,
+        "transaction_id": inbound_tx.id if inbound_tx else None,
         "plan": plan,
     }
 
@@ -2084,6 +2418,7 @@ def update_production_run_schedule(
     payload: ProductionRunSchedulePayload,
     db: Session = Depends(get_db),
 ):
+    acquire_planner_lock(db)
     run = db.scalar(
         select(ProductionRun)
         .where(ProductionRun.id == run_id)
@@ -2104,13 +2439,31 @@ def update_production_run_schedule(
         planned_start = planned_start.astimezone().replace(tzinfo=None)
     if planned_start < datetime.now() - timedelta(minutes=1):
         raise HTTPException(400, "排产开始时间不能早于当前时间")
-    # 人工拖动改期后的结束时间与自动排产使用同一生产日历算法。
-    planned_end = max(
-        calculate_production_end(
-            db, planned_start, run.planned_quantity, run.effective_daily_capacity
-        ),
-        planned_start + timedelta(seconds=60),
-    )
+    calendar = WorkingCalendar(db)
+    if payload.allow_non_working_days:
+        rate = max(float(run.effective_daily_capacity or 0), 1e-6)
+        planned_end = max(
+            planned_start + timedelta(days=float(run.planned_quantity) / rate),
+            planned_start + timedelta(seconds=60),
+        )
+    else:
+        planned_end = max(
+            calculate_production_end(
+                db, planned_start, run.planned_quantity, run.effective_daily_capacity
+            ),
+            planned_start + timedelta(seconds=60),
+        )
+        if payload.check_non_working_days:
+            non_working = calendar.non_working_dates_in_span(planned_start, planned_end)
+            if non_working:
+                raise HTTPException(
+                    409,
+                    detail={
+                        "code": "NON_WORKING_DAY_CONFLICT",
+                        "message": f"该排期占用节假日/周末时间（{', '.join(non_working[:5])}），是否保存？",
+                        "dates": non_working,
+                    },
+                )
 
     line_conflict = db.scalar(
         select(ProductionRun.id).where(
@@ -2146,15 +2499,25 @@ def update_production_run_schedule(
     if chosen_mold_slot is None:
         raise HTTPException(409, "该产品在所选时间段没有可用模具")
 
-    time_shift = planned_start - run.planned_start_at
     run.line_slot = payload.line_slot
     run.mold_slot = chosen_mold_slot
     run.planned_start_at = planned_start
     run.planned_end_at = planned_end
     run.schedule_locked = True
-    for allocation in run.allocations:
-        if allocation.estimated_completion_at:
-            allocation.estimated_completion_at += time_shift
+    cumulative = 0
+    rate = max(float(run.effective_daily_capacity or 0), 1e-6)
+    for allocation in sorted(run.allocations, key=lambda row: row.sequence):
+        cumulative += int(allocation.quantity or 0)
+        if payload.allow_non_working_days:
+            allocation.estimated_completion_at = max(
+                planned_start + timedelta(days=cumulative / rate),
+                planned_start + timedelta(seconds=60),
+            )
+        else:
+            allocation.estimated_completion_at = max(
+                calculate_production_end(db, planned_start, cumulative, rate),
+                planned_start + timedelta(seconds=60),
+            )
     db.flush()
     recalculate_production_plan(db)
     db.commit()
@@ -2168,6 +2531,7 @@ def unlock_production_run_schedule(
     run_id: int,
     db: Session = Depends(get_db),
 ):
+    acquire_planner_lock(db)
     run = db.get(ProductionRun, run_id)
     if not run:
         raise HTTPException(404, "生产批次不存在")
@@ -2289,8 +2653,8 @@ def _document_rows(
     types = (
         (
             "PURCHASE_IN", "ASSEMBLY_IN", "SEMI_FINISHED_IN",
-            "PROCESS_RETURN_IN", "SALE_RETURN_IN", "MANUAL_IN",
-            "GENERAL_IN", "OPENING",
+            "PROCESS_RETURN_IN", "SALE_RETURN_IN", "PRODUCTION_RETURN",
+            "MANUAL_IN", "GENERAL_IN", "OPENING",
         )
         if direction == "INBOUND"
         else (
@@ -2417,7 +2781,7 @@ def outbound_documents(
 
 
 @app.post("/api/stock/inbound", status_code=201)
-def inbound(payload: StockPayload, db: Session = Depends(get_db)):
+def inbound(payload: StockPayload, db: Session = Depends(get_db), request: Request = None):
     acquire_planner_lock(db)
     item = find_item(db, payload.item_id)
     if item.kind == "PRODUCT" and not float(payload.quantity).is_integer():
@@ -2435,6 +2799,16 @@ def inbound(payload: StockPayload, db: Session = Depends(get_db)):
         rebalance_product_reservations(db, {item.id})
     # 零件到货、普通成品入库都会改变待购买、可承诺库存或 ETA。
     recalculate_production_plan(db)
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="STOCK_INBOUND",
+        title=f"快捷入库 {tx.transaction_no}（{item.name}）",
+        payload=payload.model_dump(mode="json"),
+        target_entity_type="StockTransaction",
+        target_entity_id=tx.id,
+        undo_snapshot={"transaction_id": tx.id},
+    )
     db.commit()
     tx = db.scalar(
         select(StockTransaction)
@@ -2448,8 +2822,9 @@ def inbound(payload: StockPayload, db: Session = Depends(get_db)):
 
 
 @app.post("/api/stock/outbound", status_code=201)
-def outbound(payload: StockPayload, db: Session = Depends(get_db)):
-    item = find_item(db, payload.item_id)
+def outbound(payload: StockPayload, db: Session = Depends(get_db), request: Request = None):
+    acquire_planner_lock(db)
+    item = lock_active_item(db, payload.item_id)
     if item.kind == "PRODUCT":
         if not float(payload.quantity).is_integer():
             raise HTTPException(422, "产品出库数量必须为正整数")
@@ -2459,6 +2834,16 @@ def outbound(payload: StockPayload, db: Session = Depends(get_db)):
             raise HTTPException(409, f"{item.name} 可用库存不足；当前有 {reserved:g} {item.unit} 已被客单预留")
     tx = create_transaction(db, "MANUAL_OUT", [(item, -payload.quantity, item.cost_price)], payload.notes)
     recalculate_production_plan(db)
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="STOCK_OUTBOUND",
+        title=f"快捷出库 {tx.transaction_no}（{item.name}）",
+        payload=payload.model_dump(mode="json"),
+        target_entity_type="StockTransaction",
+        target_entity_id=tx.id,
+        undo_snapshot={"transaction_id": tx.id},
+    )
     db.commit()
     tx = db.scalar(
         select(StockTransaction)
@@ -2475,17 +2860,24 @@ def outbound(payload: StockPayload, db: Session = Depends(get_db)):
 def create_stock_document(
     payload: StockDocumentPayload,
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
-    item_ids = [line.item_id for line in payload.items]
+    acquire_planner_lock(db)
+    item_ids = sorted({line.item_id for line in payload.items})
+    item_query = (
+        select(InventoryItem)
+        .where(
+            InventoryItem.id.in_(item_ids),
+            InventoryItem.active.is_(True),
+            InventoryItem.kind.in_(("PART", "PRODUCT")),
+        )
+        .order_by(InventoryItem.id)
+    )
+    if item_ids and db.bind and db.bind.dialect.name != "sqlite":
+        item_query = item_query.with_for_update()
     items = {
         item.id: item
-        for item in db.scalars(
-            select(InventoryItem).where(
-                InventoryItem.id.in_(item_ids),
-                InventoryItem.active.is_(True),
-                InventoryItem.kind.in_(("PART", "PRODUCT")),
-            )
-        ).all()
+        for item in db.scalars(item_query).all()
     }
     if len(items) != len(item_ids):
         raise HTTPException(404, "单据中有物料不存在或已停用")
@@ -2532,6 +2924,16 @@ def create_stock_document(
     if affected_products:
         rebalance_product_reservations(db, affected_products)
     recalculate_production_plan(db)
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="STOCK_DOCUMENT",
+        title=f"{'出库单' if outbound else '入库单'} {tx.transaction_no}",
+        payload=payload.model_dump(mode="json"),
+        target_entity_type="StockTransaction",
+        target_entity_id=tx.id,
+        undo_snapshot={"transaction_id": tx.id},
+    )
     db.commit()
     tx = db.scalar(
         select(StockTransaction)
@@ -2572,13 +2974,15 @@ def get_order(order_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/api/orders", status_code=201)
-def create_order(payload: OrderPayload, db: Session = Depends(get_db)):
+def create_order(payload: OrderPayload, db: Session = Depends(get_db), request: Request = None):
     ids = [line.product_id for line in payload.items]
     products = lock_active_items(db, ids, "PRODUCT")
+    uid = getattr(getattr(request, "state", None), "current_user_id", None) if request is not None else None
     order = SalesOrder(
         order_no=serial("SO", db), customer_name=payload.customer_name, customer_phone=payload.customer_phone,
         customer_address=payload.customer_address, order_date=payload.order_date,
-        required_date=payload.required_date or payload.order_date, notes=payload.notes, status="DRAFT"
+        required_date=payload.required_date or payload.order_date, notes=payload.notes, status="DRAFT",
+        created_by_user_id=uid if (uid and uid > 0) else None,
     )
     order.items = [
         SalesOrderItem(
@@ -2656,15 +3060,29 @@ def load_order_for_update(db: Session, order_id: int) -> SalesOrder:
 
 
 @app.post("/api/orders/{order_id}/confirm")
-def confirm_order(order_id: int, db: Session = Depends(get_db)):
+def confirm_order(order_id: int, db: Session = Depends(get_db), request: Request = None):
     acquire_planner_lock(db)
     order = load_order_for_update(db, order_id)
     if order.status != "DRAFT":
         raise HTTPException(409, "只有草稿客单可以确认")
     order.status = "CONFIRMED"
+    uid = getattr(getattr(request, "state", None), "current_user_id", None) if request is not None else None
+    if uid and uid > 0:
+        order.submitted_by_user_id = uid
+        order.submitted_at = datetime.now()
     db.flush()
     rebalance_product_reservations(db, {line.product_id for line in order.items})
     plan = recalculate_production_plan(db)
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="SALES_ORDER_CONFIRM",
+        title=f"确认客单 {order.order_no}",
+        payload={"order_id": order.id},
+        target_entity_type="SalesOrder",
+        target_entity_id=order.id,
+        undo_snapshot={"order_id": order.id},
+    )
     db.commit()
     refreshed = load_order(db, order.id)
     return {
@@ -2921,6 +3339,7 @@ def create_order_return(
     order_id: int,
     payload: OrderReturnPayload,
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
     acquire_planner_lock(db)
     # MySQL 下锁 SalesOrder 行，与 _ship_order 使用同一主锁，
@@ -2965,14 +3384,18 @@ def create_order_return(
         return_cost = _order_item_return_unit_cost(db, line)
         line_snapshots[requested.order_item_id] = (refund_price, return_cost)
     restock_changes = []
+    return_price_snapshots: dict[int, tuple[float, float]] = {}
     for requested in payload.items:
         line = line_by_id[requested.order_item_id]
         if requested.restock:
+            refund_price, return_cost = line_snapshots[requested.order_item_id]
             restock_changes.append((
                 line.product,
                 requested.quantity,
-                line_snapshots[requested.order_item_id][1],
+                return_cost,
             ))
+            unit_p = round(refund_price, 2)
+            return_price_snapshots[line.product_id] = (unit_p, round(unit_p * requested.quantity, 2))
     transaction = None
     if restock_changes:
         transaction = create_transaction(
@@ -2982,6 +3405,7 @@ def create_order_return(
             payload.notes or f"客单 {order.order_no} 退货入库（{'退款' if payload.resolution == 'REFUND' else '换货'}）",
             related_order_id=order.id,
             occurred_at=occurred_at,
+            price_snapshots=return_price_snapshots,
         )
     created = []
     affected_products: set[int] = set()
@@ -3032,11 +3456,28 @@ def create_order_return(
                 notes=payload.notes.strip(),
             )
     if affected_products:
+        db.flush()
         rebalance_product_reservations(db, affected_products)
         recalculate_production_plan(db)
     db.commit()
     for row in created:
         row.product = line_by_id[row.order_item_id].product
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="ORDER_RETURN",
+        title=f"客单 {order.order_no} 退货 {return_no}",
+        payload={"order_id": order.id, **payload.model_dump(mode="json")},
+        target_entity_type="OrderReturn",
+        target_entity_id=created[0].id if created else None,
+        undo_snapshot={
+            "order_id": order.id,
+            "return_ids": [int(row.id) for row in created],
+            "transaction_id": transaction.id if transaction else None,
+            "previous_order_status": order.status,
+        },
+    )
+    db.commit()
     return {
         "return_no": return_no,
         "resolution": payload.resolution,
@@ -3129,7 +3570,7 @@ def _ship_order(
         original_quantity = min(quantity, original_remaining)
         replacement_quantity = quantity - original_quantity
         changes.append((line.product, -quantity, line.product.cost_price))
-        unit_price = float((price_overrides or {}).get(line_id, line.unit_price))
+        unit_price = round(float((price_overrides or {}).get(line_id, line.unit_price)), 2)
         # 单据金额快照只按原单履约计价：换货补发不产生新的销售金额。
         price_snapshots[line.product_id] = (
             unit_price,
@@ -3202,8 +3643,9 @@ def ship_order_lines(
     order_id: int,
     payload: OrderShipmentPayload,
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
-    return _ship_order(
+    result = _ship_order(
         db,
         order_id,
         {line.order_item_id: line.quantity for line in payload.items},
@@ -3215,11 +3657,35 @@ def ship_order_lines(
         payload.counterparty_phone or None,
         payload.counterparty_address or None,
     )
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="ORDER_SHIP",
+        title=f"客单出库 {result['transaction_no']}",
+        payload={"order_id": order_id, **payload.model_dump(mode="json")},
+        target_entity_type="StockTransaction",
+        target_entity_id=int(result["transaction_id"]),
+        undo_snapshot={"transaction_id": int(result["transaction_id"]), "order_id": order_id},
+    )
+    db.commit()
+    return result
 
 
 @app.post("/api/orders/{order_id}/ship-all", status_code=201)
-def ship_order_all(order_id: int, db: Session = Depends(get_db)):
-    return _ship_order(db, order_id, None)
+def ship_order_all(order_id: int, db: Session = Depends(get_db), request: Request = None):
+    result = _ship_order(db, order_id, None)
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="ORDER_SHIP",
+        title=f"客单整单出库 {result['transaction_no']}",
+        payload={"order_id": order_id, "ship_all": True},
+        target_entity_type="StockTransaction",
+        target_entity_id=int(result["transaction_id"]),
+        undo_snapshot={"transaction_id": int(result["transaction_id"]), "order_id": order_id},
+    )
+    db.commit()
+    return result
 
 
 @app.post("/api/orders/{order_id}/fulfill", deprecated=True)
@@ -3550,6 +4016,7 @@ def reverse_stock_transaction(
 
 
 def _apply_stocktake(payload: StocktakePayload, db: Session) -> dict:
+    acquire_planner_lock(db)
     item_ids = [line.item_id for line in payload.items]
     item_query = (
         select(InventoryItem)
@@ -3575,6 +4042,8 @@ def _apply_stocktake(payload: StocktakePayload, db: Session) -> dict:
     outbound_changes: list[tuple[InventoryItem, float, float]] = []
     for requested in payload.items:
         item = items[requested.item_id]
+        if item.kind == "PRODUCT" and not float(requested.physical_count).is_integer():
+            raise HTTPException(422, f"{item.name} 的成品盘点数量必须为整数")
         system_qty = float(item.stock_qty)
         physical_qty = float(requested.physical_count)
         diff = round(physical_qty - system_qty, 6)
@@ -3633,8 +4102,22 @@ def _apply_stocktake(payload: StocktakePayload, db: Session) -> dict:
 
 
 @app.post("/api/stock/stocktake", status_code=201)
-def stocktake(payload: StocktakePayload, db: Session = Depends(get_db)):
-    return _apply_stocktake(payload, db)
+def stocktake(payload: StocktakePayload, db: Session = Depends(get_db), request: Request = None):
+    result = _apply_stocktake(payload, db)
+    tx_ids = [int(t["id"]) for t in result.get("transactions", [])]
+    if tx_ids:
+        record_submitted_draft(
+            db,
+            request=request,
+            entry_type="STOCKTAKE",
+            title=f"库存盘点（差异 {result.get('discrepancy_count', 0)} 项）",
+            payload=payload.model_dump(mode="json"),
+            target_entity_type="StockTransaction",
+            target_entity_id=tx_ids[0],
+            undo_snapshot={"transaction_ids": tx_ids},
+        )
+        db.commit()
+    return result
 
 
 @app.post("/api/stock/reconcile", status_code=201, deprecated=True)
@@ -3704,11 +4187,12 @@ def receivable_dict(row: Receivable) -> dict:
         "id": row.id,
         "receivable_no": row.receivable_no,
         "order_id": row.order_id,
+        "order_no": row.order.order_no if row.order else "",
         "related_stock_transaction_id": row.related_stock_transaction_id,
         "customer_name": row.customer_name,
         "amount": float(row.amount),
         "settled_amount": float(row.settled_amount or 0),
-        "remaining_amount": float(row.amount) - float(row.settled_amount or 0),
+        "remaining_amount": round(float(row.amount) - float(row.settled_amount or 0), 2),
         "status": row.status,
         "notes": row.notes,
         "created_at": row.created_at.isoformat(),
@@ -3722,7 +4206,7 @@ def list_receivables(
     keyword: str = "",
     db: Session = Depends(get_db),
 ):
-    query = select(Receivable)
+    query = select(Receivable).options(selectinload(Receivable.order))
     if status and status.strip():
         query = query.where(Receivable.status == status.strip().upper())
     if keyword.strip():
@@ -3730,6 +4214,7 @@ def list_receivables(
         query = query.where(or_(
             Receivable.receivable_no.ilike(token),
             Receivable.customer_name.ilike(token),
+            Receivable.order.has(SalesOrder.order_no.ilike(token)),
         ))
     rows = db.scalars(query.order_by(Receivable.created_at.desc())).all()
     result = []
@@ -3749,7 +4234,7 @@ def payment_dict(row: Payment) -> dict:
         "customer_name": row.customer_name,
         "amount": float(row.amount),
         "allocated_amount": float(row.allocated_amount or 0),
-        "remaining_amount": float(row.amount) - float(row.allocated_amount or 0),
+        "remaining_amount": round(float(row.amount) - float(row.allocated_amount or 0), 2),
         "payment_date": row.payment_date.isoformat(),
         "method": row.method,
         "notes": row.notes,
@@ -3791,16 +4276,31 @@ def list_payments(
 def create_payment(
     payload: PaymentPayload,
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
+    amount = round(float(payload.amount), 2)
+    if amount <= 0:
+        raise HTTPException(400, "收款金额必须大于 0.00")
     payment = Payment(
         payment_no=serial("PAY", db),
         customer_name=payload.customer_name.strip(),
-        amount=round(payload.amount, 2),
+        amount=amount,
         payment_date=payload.payment_date,
         method=payload.method,
         notes=payload.notes.strip(),
     )
     db.add(payment)
+    db.flush()
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="PAYMENT",
+        title=f"收款登记 {payment.payment_no}（{payment.customer_name}）",
+        payload=payload.model_dump(mode="json"),
+        target_entity_type="Payment",
+        target_entity_id=payment.id,
+        undo_snapshot={"payment_id": payment.id},
+    )
     db.commit()
     db.refresh(payment)
     return payment_dict(payment)
@@ -3811,19 +4311,15 @@ def allocate_payment(
     payment_id: int,
     payload: PaymentAllocationPayload,
     db: Session = Depends(get_db),
+    request: Request = None,
 ):
-    # 固定顺序加行锁（MySQL；SQLite 忽略）：先 Payment 后 Receivable，
-    # 防止两个并发请求同时看到同一份余额而双双核销成功。
-    payment_query = (
-        select(Payment)
-        .where(Payment.id == payment_id)
-        .options(selectinload(Payment.allocations))
-    )
-    receivable_query = (
-        select(Receivable)
-        .where(Receivable.id == payload.receivable_id)
-        .options(selectinload(Receivable.allocations))
-    )
+    alloc_amount = round(float(payload.amount), 2)
+    if alloc_amount <= 0:
+        raise HTTPException(400, "核销金额必须大于 0.00")
+    # 固定顺序加行锁（MySQL；SQLite 忽略）：先 Payment 后 Receivable，再锁贷项，
+    # 且不提前触发 selectinload 非锁读，防止 REPEATABLE READ 读到旧快照。
+    payment_query = select(Payment).where(Payment.id == payment_id)
+    receivable_query = select(Receivable).where(Receivable.id == payload.receivable_id)
     if db.bind and db.bind.dialect.name != "sqlite":
         payment_query = payment_query.with_for_update()
         receivable_query = receivable_query.with_for_update()
@@ -3833,22 +4329,26 @@ def allocate_payment(
     receivable = db.scalar(receivable_query)
     if not receivable:
         raise HTTPException(404, "应收记录不存在")
-    if receivable.status == "CANCELLED":
-        raise HTTPException(409, "已取消的应收不能核销")
+    if receivable.status in {"CANCELLED", "SETTLED"}:
+        raise HTTPException(409, "已结清或已取消的应收不能再核销")
     if (payment.customer_name or "").strip() != (receivable.customer_name or "").strip():
         raise HTTPException(
             409,
             f"收款客户 {payment.customer_name} 与应收客户 {receivable.customer_name} 不一致，不能核销",
         )
-    payment_remaining = float(payment.amount) - float(payment.allocated_amount or 0)
-    credit_offset = _receivable_credit_offset(db, receivable.id)
+    credit_query = select(CustomerCredit).where(
+        CustomerCredit.receivable_id == receivable.id,
+        CustomerCredit.kind == "OFFSET_RECEIVABLE",
+    )
+    if db.bind and db.bind.dialect.name != "sqlite":
+        credit_query = credit_query.with_for_update()
+    credit_offset = round(sum(float(c.amount or 0) for c in db.scalars(credit_query).all()), 2)
+    payment_remaining = round(float(payment.amount) - float(payment.allocated_amount or 0), 2)
     receivable_remaining = _receivable_net_remaining(receivable, credit_offset)
-    if payload.amount > payment_remaining + 1e-9:
-        raise HTTPException(409, f"付款剩余可分配 {payment_remaining:.2f}，不足以分配 {payload.amount:.2f}")
-    if payload.amount > receivable_remaining + 1e-9:
-        raise HTTPException(409, f"应收剩余可核销 {receivable_remaining:.2f}，不足以核销 {payload.amount:.2f}")
-    # 同一 (payment, receivable) 只保留一行分配：多次核销累加到现有行，
-    # 否则撞唯一约束且审计口径破碎。
+    if alloc_amount > payment_remaining + 1e-9:
+        raise HTTPException(409, f"付款剩余可分配 {payment_remaining:.2f}，不足以分配 {alloc_amount:.2f}")
+    if alloc_amount > receivable_remaining + 1e-9:
+        raise HTTPException(409, f"应收剩余可核销 {receivable_remaining:.2f}，不足以核销 {alloc_amount:.2f}")
     allocation = db.scalar(
         select(PaymentAllocation).where(
             PaymentAllocation.payment_id == payment.id,
@@ -3859,14 +4359,28 @@ def allocate_payment(
         allocation = PaymentAllocation(
             payment_id=payment.id,
             receivable_id=receivable.id,
-            amount=round(payload.amount, 2),
+            amount=alloc_amount,
         )
         db.add(allocation)
     else:
-        allocation.amount = round(float(allocation.amount) + float(payload.amount), 2)
-    payment.allocated_amount = round(float(payment.allocated_amount or 0) + payload.amount, 2)
-    receivable.settled_amount = round(float(receivable.settled_amount or 0) + payload.amount, 2)
+        allocation.amount = round(float(allocation.amount) + alloc_amount, 2)
+    payment.allocated_amount = round(float(payment.allocated_amount or 0) + alloc_amount, 2)
+    receivable.settled_amount = round(float(receivable.settled_amount or 0) + alloc_amount, 2)
     receivable.status = _receivable_status_from_net(receivable, credit_offset)
+    record_submitted_draft(
+        db,
+        request=request,
+        entry_type="PAYMENT_ALLOCATE",
+        title=f"应收核销 {payment.payment_no} → {receivable.receivable_no}",
+        payload={"payment_id": payment.id, **payload.model_dump(mode="json")},
+        target_entity_type="Payment",
+        target_entity_id=payment.id,
+        undo_snapshot={
+            "payment_id": payment.id,
+            "receivable_id": receivable.id,
+            "amount": alloc_amount,
+        },
+    )
     db.commit()
     db.refresh(payment)
     return payment_dict(payment)
@@ -3882,7 +4396,7 @@ def customer_credit_dict(row: CustomerCredit) -> dict:
         "customer_name": row.customer_name,
         "amount": float(row.amount),
         "settled_amount": float(row.settled_amount or 0),
-        "remaining_amount": float(row.amount) - float(row.settled_amount or 0),
+        "remaining_amount": round(float(row.amount) - float(row.settled_amount or 0), 2),
         "kind": row.kind,
         "status": row.status,
         "notes": row.notes,
@@ -3926,10 +4440,13 @@ def settle_customer_credit(
         raise HTTPException(404, "客户贷项不存在")
     if credit.status == "SETTLED":
         raise HTTPException(409, "该贷项已结清")
-    remaining = float(credit.amount) - float(credit.settled_amount or 0)
-    if payload.settled_amount > remaining + 1e-9:
-        raise HTTPException(409, f"贷项剩余 {remaining:.2f}，不足以登记 {payload.settled_amount:.2f}")
-    credit.settled_amount = round(float(credit.settled_amount or 0) + payload.settled_amount, 2)
+    settle_amt = round(float(payload.settled_amount), 2)
+    if settle_amt <= 0:
+        raise HTTPException(400, "退款金额必须大于 0.00")
+    remaining = round(float(credit.amount) - float(credit.settled_amount or 0), 2)
+    if settle_amt > remaining + 1e-9:
+        raise HTTPException(409, f"贷项剩余 {remaining:.2f}，不足以登记 {settle_amt:.2f}")
+    credit.settled_amount = round(float(credit.settled_amount or 0) + settle_amt, 2)
     if float(credit.settled_amount) >= float(credit.amount) - 1e-9:
         credit.status = "SETTLED"
     if payload.notes.strip():
@@ -4021,6 +4538,7 @@ def update_user(user_id: int, payload: UserUpdatePayload, request: Request, db: 
     user.active = payload.active
     if payload.password:
         user.password_hash = hash_password(payload.password)
+        user.token_version = int(user.token_version or 0) + 1
     db.commit()
     state = getattr(request, "state", None)
     if state is not None:
@@ -4087,9 +4605,14 @@ def restore_backup(filename: str, payload: BackupRestorePayload, request: Reques
         else:
             path = resolve_backup_file(filename)
             result = restore_backup_archive(db, path)
+        rb_count = int(result.get("rolled_back_count") or 0)
         request.state.audit_target = filename
-        request.state.audit_detail = f"backup={filename}; stage=COMPLETED"
-        request.state.audit_summary = f"备份 {filename} 恢复成功，派生状态已重建并通过校验"
+        request.state.audit_detail = f"backup={filename}; stage=COMPLETED; rolled_back={rb_count}"
+        request.state.audit_summary = (
+            f"回退至 {filename}（覆盖 {rb_count} 条较新操作），请及时检查数据"
+            if rb_count > 0
+            else f"回退至 {filename}，请及时检查数据"
+        )
         return result
     except BackupError as error:
         raise HTTPException(400, str(error)) from error
@@ -4102,7 +4625,6 @@ def restore_backup(filename: str, payload: BackupRestorePayload, request: Reques
         raise HTTPException(500, str(error)) from error
 
 
-@app.middleware("http")
 async def security_headers(request: Request, call_next):
     response = await call_next(request)
     # 内部 ERP 不允许被搜索引擎与机器人抓取索引。
@@ -4110,9 +4632,183 @@ async def security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+    )
     return response
 
 
+# Starlette 中间件按 LIFO（后注册在外层）执行：
+# 外 -> 内：security_headers -> CORSMiddleware -> enforce_rbac -> broadcast_successful_writes -> handler
+app.add_middleware(BaseHTTPMiddleware, dispatch=broadcast_successful_writes)
+app.add_middleware(BaseHTTPMiddleware, dispatch=enforce_rbac)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3333", "http://127.0.0.1:3333", "http://localhost:8000", "http://127.0.0.1:8000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Refreshed-Token", DATA_EPOCH_HEADER],
+)
+app.add_middleware(BaseHTTPMiddleware, dispatch=security_headers)
+
+
+
+
+@app.post("/api/orders/{order_id}/revert-draft")
+def revert_sales_order_to_draft(
+    order_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user_id = int(getattr(getattr(request, "state", None), "current_user_id", 0) or 0)
+    if user_id <= 0:
+        raise HTTPException(403, "请使用本人账号登录后操作")
+    order = revert_order_to_draft(db, order_id, user_id=user_id, enforce_window=True)
+    linked = db.scalars(
+        select(EntryDraft).where(
+            EntryDraft.entry_type == "SALES_ORDER_CONFIRM",
+            EntryDraft.target_entity_id == order_id,
+            EntryDraft.status == "SUBMITTED",
+            EntryDraft.submitted_by_user_id == user_id,
+        )
+    ).all()
+    for d in linked:
+        d.status = "DRAFT"
+        d.submitted_at = None
+        d.submitted_by_user_id = None
+        d.undo_snapshot_json = None
+    db.commit()
+    return {"ok": True, "order": order_dict(load_order(db, order.id))}
+
+
+@app.get("/api/drafts")
+def list_entry_drafts(
+    entry_type: str = "",
+    include_submitted: bool = True,
+    request: Request = None,
+    db: Session = Depends(get_db),
+):
+    user_id = int(getattr(getattr(request, "state", None), "current_user_id", 0) or 0)
+    if user_id <= 0:
+        return []
+    query = select(EntryDraft).where(EntryDraft.created_by_user_id == user_id)
+    types = [t.strip().upper() for t in entry_type.split(",") if t.strip()]
+    if types:
+        query = query.where(EntryDraft.entry_type.in_(types))
+    if not include_submitted:
+        query = query.where(EntryDraft.status == "DRAFT")
+    rows = db.scalars(query.order_by(EntryDraft.updated_at.desc(), EntryDraft.id.desc()).limit(100)).all()
+    now = datetime.now()
+    result = []
+    for row in rows:
+        item = draft_dict(row, now=now)
+        if row.status == "SUBMITTED" and not item["can_undo"]:
+            continue
+        result.append(item)
+    return result
+
+
+@app.post("/api/drafts", status_code=201)
+def create_entry_draft(
+    payload: EntryDraftPayload,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user_id = int(getattr(getattr(request, "state", None), "current_user_id", 0) or 0)
+    username = str(getattr(getattr(request, "state", None), "current_username", "") or "")
+    if user_id <= 0:
+        raise HTTPException(403, "请使用本人账号登录后保存草稿")
+    etype = payload.entry_type.strip().upper()
+    if etype not in SUPPORTED_ENTRY_TYPES:
+        raise HTTPException(400, f"不支持的草稿类型: {etype}")
+    draft_count = db.scalar(
+        select(func.count())
+        .select_from(EntryDraft)
+        .where(EntryDraft.created_by_user_id == user_id, EntryDraft.status == "DRAFT")
+    ) or 0
+    if int(draft_count) >= 100:
+        raise HTTPException(409, "未提交草稿数量已达上限（100条），请先清理或提交后再新建")
+    row = EntryDraft(
+        entry_type=etype,
+        status="DRAFT",
+        title=(payload.title or etype).strip()[:255],
+        payload_json=json.dumps(payload.payload, ensure_ascii=False, default=str),
+        created_by_user_id=user_id,
+        created_by_username=username[:120],
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return draft_dict(row)
+
+
+@app.put("/api/drafts/{draft_id}")
+def update_entry_draft(
+    draft_id: int,
+    payload: EntryDraftUpdatePayload,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user_id = int(getattr(getattr(request, "state", None), "current_user_id", 0) or 0)
+    row = db.get(EntryDraft, draft_id)
+    if not row:
+        raise HTTPException(404, "草稿不存在")
+    if row.created_by_user_id != user_id:
+        raise HTTPException(403, "只能编辑本人创建的草稿")
+    if row.status != "DRAFT":
+        raise HTTPException(409, "已提交记录不能直接编辑，请先在 5 分钟内撤回至草稿")
+    if payload.title is not None:
+        row.title = payload.title.strip()[:255]
+    row.payload_json = json.dumps(payload.payload, ensure_ascii=False, default=str)
+    db.commit()
+    db.refresh(row)
+    return draft_dict(row)
+
+
+@app.delete("/api/drafts/{draft_id}")
+def delete_entry_draft(
+    draft_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user_id = int(getattr(getattr(request, "state", None), "current_user_id", 0) or 0)
+    row = db.get(EntryDraft, draft_id)
+    if not row:
+        raise HTTPException(404, "草稿不存在")
+    if row.created_by_user_id != user_id:
+        raise HTTPException(403, "只能删除本人创建的草稿")
+    if row.status != "DRAFT":
+        raise HTTPException(409, "已提交记录不能直接删除")
+    db.delete(row)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/drafts/{draft_id}/submit", status_code=201)
+def submit_entry_draft(
+    draft_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    row = db.get(EntryDraft, draft_id)
+    if not row:
+        raise HTTPException(404, "草稿不存在")
+    return submit_draft(db, row, request)
+
+
+@app.post("/api/drafts/{draft_id}/undo")
+def undo_entry_draft(
+    draft_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    row = db.get(EntryDraft, draft_id)
+    if not row:
+        raise HTTPException(404, "提交记录不存在")
+    return undo_draft(db, row, request)
+
 @app.get("/robots.txt", include_in_schema=False)
 def robots_txt():
     from fastapi.responses import PlainTextResponse

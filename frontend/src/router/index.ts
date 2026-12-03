@@ -304,13 +304,13 @@ export const constantRoutes: RouteRecordRaw[] = [
         path: "backups",
         component: () => import("@/pages/erp/backups.vue"),
         name: "Backups",
-        meta: { title: "数据备份", elIcon: "RefreshLeft" }
+        meta: { title: "数据备份", elIcon: "RefreshLeft", roles: ["ADMIN"] }
       },
       {
         path: "users",
         component: () => import("@/pages/erp/users.vue"),
         name: "Users",
-        meta: { title: "用户管理", elIcon: "User", keepAlive: true }
+        meta: { title: "用户管理", elIcon: "User", keepAlive: true, roles: ["ADMIN"] }
       },
       {
         path: "calendar",
@@ -348,6 +348,27 @@ export const constantRoutes: RouteRecordRaw[] = [
     ]
   },
   {
+    path: "/lite-purchase",
+    component: Layouts,
+    redirect: "/lite-purchase/requirements",
+    name: "LitePurchaseRoot",
+    meta: { title: "采购", elIcon: "ShoppingCart", alwaysShow: true },
+    children: [
+      {
+        path: "requirements",
+        component: () => import("@/pages/erp/purchase.vue"),
+        name: "LitePurchaseRequirements",
+        meta: { title: "采购需求", keepAlive: true }
+      },
+      {
+        path: "arrivals",
+        component: () => import("@/pages/erp/purchase-arrival.vue"),
+        name: "LitePurchaseArrival",
+        meta: { title: "到货登记", keepAlive: true }
+      }
+    ]
+  },
+  {
     path: "/lite-production",
     component: Layouts,
     redirect: "/lite-production/schedule",
@@ -371,6 +392,32 @@ export const constantRoutes: RouteRecordRaw[] = [
         component: () => import("@/pages/erp/external-processing.vue"),
         name: "LiteExternalProcessing",
         meta: { title: "外协加工", keepAlive: true }
+      }
+    ]
+  },
+  {
+    path: "/lite-stock-documents",
+    component: Layouts,
+    redirect: "/lite-stock-documents/list",
+    name: "LiteStockDocumentsRoot",
+    meta: { title: "出入库", elIcon: "Sort", alwaysShow: true },
+    children: [
+      {
+        path: "list",
+        component: () => import("@/pages/erp/documents.vue"),
+        name: "LiteStockDocuments",
+        meta: {
+          title: "库存单据",
+          documentContext: "inventory",
+          documentDirection: "both",
+          keepAlive: true
+        }
+      },
+      {
+        path: "history",
+        component: () => import("@/pages/erp/inventory-history.vue"),
+        name: "LiteInventoryHistory",
+        meta: { title: "库存流水", stockView: "history", keepAlive: true }
       }
     ]
   },
@@ -433,53 +480,6 @@ export const constantRoutes: RouteRecordRaw[] = [
         path: "movements",
         redirect: "/lite-stock-documents/history",
         meta: { hidden: true }
-      }
-    ]
-  },
-  {
-    path: "/lite-stock-documents",
-    component: Layouts,
-    redirect: "/lite-stock-documents/list",
-    name: "LiteStockDocumentsRoot",
-    meta: { title: "出入库", elIcon: "Sort", alwaysShow: true },
-    children: [
-      {
-        path: "list",
-        component: () => import("@/pages/erp/documents.vue"),
-        name: "LiteStockDocuments",
-        meta: {
-          title: "库存单据",
-          documentContext: "inventory",
-          documentDirection: "both",
-          keepAlive: true
-        }
-      },
-      {
-        path: "history",
-        component: () => import("@/pages/erp/inventory-history.vue"),
-        name: "LiteInventoryHistory",
-        meta: { title: "库存流水", stockView: "history", keepAlive: true }
-      }
-    ]
-  },
-  {
-    path: "/lite-purchase",
-    component: Layouts,
-    redirect: "/lite-purchase/requirements",
-    name: "LitePurchaseRoot",
-    meta: { title: "采购", elIcon: "ShoppingCart", alwaysShow: true },
-    children: [
-      {
-        path: "requirements",
-        component: () => import("@/pages/erp/purchase.vue"),
-        name: "LitePurchaseRequirements",
-        meta: { title: "采购需求", keepAlive: true }
-      },
-      {
-        path: "arrivals",
-        component: () => import("@/pages/erp/purchase-arrival.vue"),
-        name: "LitePurchaseArrival",
-        meta: { title: "到货登记", keepAlive: true }
       }
     ]
   },

@@ -269,6 +269,19 @@ useLiveRefresh(() => load(true))
             {{ productQty(row.daily_capacity) }} {{ row.unit }}/日
           </template>
         </el-table-column>
+        <el-table-column label="外协工序" min-width="155">
+          <template #default="{ row }">
+            <el-tag
+              v-if="row.kind === 'PRODUCT' && row.requires_external_processing"
+              type="warning"
+              size="small"
+              effect="plain"
+            >
+              外协：{{ row.external_process_name }}（{{ row.default_external_lead_days || 0 }}天）
+            </el-tag>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
         <el-table-column label="状态" width="85">
           <template #default="{ row }">
             <el-tag :type="row.low_stock ? 'danger' : 'success'" size="small">
@@ -462,6 +475,19 @@ useLiveRefresh(() => load(true))
             />
           </el-form-item>
         </div>
+        <template v-if="isProduct">
+          <el-form-item label="需要外协加工">
+            <el-switch v-model="form.requires_external_processing" />
+          </el-form-item>
+          <div v-if="form.requires_external_processing" class="form-grid">
+            <el-form-item label="外协工序名称" required>
+              <el-input v-model="form.external_process_name" placeholder="如：喷漆、电镀" />
+            </el-form-item>
+            <el-form-item label="默认外协周期（天）">
+              <el-input-number v-model="form.default_external_lead_days" :min="0" :precision="0" :controls="false" style="width:100%" />
+            </el-form-item>
+          </div>
+        </template>
         <div v-if="isProduct" class="section-label">
           <span>BOM 材料清单</span><el-button size="small" plain @click="addComponent">
             <el-icon><Plus /></el-icon>添加一行

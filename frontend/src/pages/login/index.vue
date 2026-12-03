@@ -38,7 +38,7 @@ const loginFormRules: FormRules = {
   ],
   password: [
     { required: true, message: "请输入密码", trigger: "blur" },
-    { min: 8, max: 16, message: "长度在 8 到 16 个字符", trigger: "blur" }
+    { min: 8, max: 72, message: "长度在 8 到 72 个字符", trigger: "blur" }
   ]
 }
 

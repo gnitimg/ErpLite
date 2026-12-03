@@ -26,7 +26,7 @@ def _is_loopback(host: str | None) -> bool:
 
 def resolve_database_url() -> str:
     """解析数据库配置，并在 production 对外部凭据执行 fail-close。"""
-    production = os.getenv("ERP_ENV", "dev").strip().lower() == "production"
+    production = os.getenv("ERP_ENV", "dev").strip().lower() in {"production", "prod"}
     bundled_local = _enabled("ERP_BUNDLED_LOCAL_MYSQL")
     configured_url = os.getenv("ERP_DATABASE_URL")
 

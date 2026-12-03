@@ -16,7 +16,10 @@ from .models import User
 
 logger = logging.getLogger("uvicorn.error")
 
-TOKEN_TTL_SECONDS = 86400 * 7
+TOKEN_TTL_SECONDS = 3600 * 6
+
+# 滑动续期阈值：已签发超过 5 分钟的有效用户令牌在业务请求响应时自动续期 6 小时。
+TOKEN_REFRESH_INTERVAL_SECONDS = 300
 
 # Break-glass 应急管理员令牌只活 2 小时，且开关一关立即失效（见 current_role_for）。
 EMERGENCY_TOKEN_TTL_SECONDS = 3600 * 2
@@ -32,13 +35,12 @@ PUBLIC_API_PATHS = {
     "/api/v1/auth/login",
     "/api/v1/auth/change-password",
     "/api/v1/auth/status",
-    "/api/v1/auth/captcha",
     "/api/v1/auth/register",
     "/api/health",
     "/api/events",
 }
 
-# 登录/注册限流：同一 IP 在窗口内失败次数达到上限后暂时拒绝（防机器人暴力尝试）。
+# 登录限流：同一 IP 在单次登录周期内（自上次成功登录起）连续失败达到上限后暂时拒绝。
 AUTH_RATE_LIMIT_WINDOW_SECONDS = 600
 AUTH_RATE_LIMIT_MAX_FAILURES = 10
 
@@ -49,8 +51,6 @@ BOT_UA_MARKERS = (
     "curl/", "wget/", "libwww", "scrapy", "headlesschrome",
 )
 
-CAPTCHA_TTL_SECONDS = 300
-
 # 仅 ADMIN 可访问（任意方法）：用户管理、备份全生命周期。
 ADMIN_ONLY_PREFIXES = ("/api/users", "/api/backups")
 
@@ -59,7 +59,18 @@ ADMIN_WRITE_PREFIXES = (
     "/api/system/production-settings",
     "/api/system/print-settings",
     "/api/system/document-numbering",
+    "/api/system/calendar/exceptions",
+    "/api/production/plan/recalculate",
 )
+
+# 强制改密期间仅允许访问的接口路径。
+MUST_CHANGE_PASSWORD_ALLOWED_PATHS = {
+    "/api/v1/auth/change-password",
+    "/api/v1/users/me",
+    "/api/health",
+    "/api/events",
+    "/api/version",
+}
 
 # 登录用户自己的界面偏好不属于业务写入，只需有效登录态。
 SELF_SERVICE_WRITE_PATHS = {"/api/v1/users/me/navigation"}
@@ -133,7 +144,12 @@ def _b64url_decode(s: str) -> bytes:
 
 
 def create_access_token(
-    user_id: int, username: str, role: str, display_name: str = "", ttl_seconds: int | None = None
+    user_id: int,
+    username: str,
+    role: str,
+    display_name: str = "",
+    ttl_seconds: int | None = None,
+    token_version: int = 0,
 ) -> str:
     header = {"alg": "HS256", "typ": "JWT"}
     payload = {
@@ -141,6 +157,7 @@ def create_access_token(
         "username": username,
         "role": role,
         "display_name": display_name,
+        "tv": int(token_version),
         "iat": int(time.time()),
         "exp": int(time.time()) + (ttl_seconds or TOKEN_TTL_SECONDS),
     }
@@ -157,11 +174,15 @@ def verify_token(token: str) -> dict:
         raise HTTPException(401, "无效的令牌格式")
     h, p, s = parts
     try:
+        header_bytes = _b64url_decode(h)
         signature = _b64url_decode(s)
         payload_bytes = _b64url_decode(p)
+        header = json.loads(header_bytes)
     except Exception as error:
         # 非法 base64 / 非法 JSON 一律按无效令牌处理，绝不让畸形输入变成 500。
         raise HTTPException(401, "无效的令牌格式") from error
+    if not isinstance(header, dict) or header.get("alg") != "HS256":
+        raise HTTPException(401, "令牌签名算法无效")
     expected_sig = hmac.new(_get_secret(), f"{h}.{p}".encode("utf-8"), hashlib.sha256).digest()
     if not hmac.compare_digest(signature, expected_sig):
         raise HTTPException(401, "令牌签名无效")
@@ -171,7 +192,8 @@ def verify_token(token: str) -> dict:
         raise HTTPException(401, "无效的令牌格式") from error
     if not isinstance(payload, dict):
         raise HTTPException(401, "无效的令牌格式")
-    if payload.get("exp", 0) < int(time.time()):
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)) or exp < int(time.time()):
         raise HTTPException(401, "令牌已过期")
     return payload
 
@@ -212,25 +234,36 @@ def emergency_token_still_valid(payload: dict) -> bool:
     )
 
 
-def current_role_for(payload: dict, db: Session) -> str | None:
-    """按数据库当前状态解析令牌的角色；返回 None 表示令牌已失效。
+def current_user_state_for(payload: dict, db: Session) -> tuple[str | None, bool]:
+    """按数据库当前状态解析令牌的角色与强制改密状态；角色为 None 表示令牌已失效。
 
     - 普通用户：必须仍存在且 active，角色取数据库当前值（改角色/停用立即生效，
-      不等 7 天令牌过期）；
+      不等 6 小时令牌过期）；
     - 应急管理员令牌：开关关闭、凭据不再满足强度要求、或用户名已轮换时立即作废。
     """
     try:
         user_id = int(payload.get("sub", "0") or 0)
     except (TypeError, ValueError):
-        return None
+        return None, False
     if user_id > 0:
         user = db.get(User, user_id)
         if not user or not user.active:
-            return None
-        return user.role
+            return None, False
+        try:
+            token_tv = int(payload.get("tv", 0) or 0)
+        except (TypeError, ValueError):
+            return None, False
+        if token_tv != int(user.token_version or 0):
+            return None, False
+        return user.role, bool(user.must_change_password)
     if payload.get("role") == "ADMIN":
-        return "ADMIN" if emergency_token_still_valid(payload) else None
-    return None
+        return ("ADMIN" if emergency_token_still_valid(payload) else None), False
+    return None, False
+
+
+def current_role_for(payload: dict, db: Session) -> str | None:
+    role, _ = current_user_state_for(payload, db)
+    return role
 
 
 def get_current_user(request: Request, db: Session = None) -> dict:
@@ -271,11 +304,13 @@ def required_role_for(path: str, method: str) -> str | None:
     - 系统级设置（生产设置、打印设置）修改仅 ADMIN，读取放开；
     - 其余 GET 只需登录（VIEWER 可读），写操作需要 OPERATOR。
     """
+    if method.upper() == "OPTIONS":
+        return None
     if path in PUBLIC_API_PATHS:
         return None
     if path.startswith(ADMIN_ONLY_PREFIXES):
         return "ADMIN"
-    if method.upper() in {"GET", "HEAD", "OPTIONS"}:
+    if method.upper() in {"GET", "HEAD"}:
         return "VIEWER"
     if path in SELF_SERVICE_WRITE_PATHS:
         return "VIEWER"
@@ -295,6 +330,18 @@ def load_user(db: Session, user_id: int) -> User | None:
     return user if user and user.active else None
 
 
+def should_refresh_token(payload: dict) -> bool:
+    """普通用户令牌距签发超过刷新间隔时返回 True，用于 6 小时滑动保活。"""
+    try:
+        user_id = int(payload.get("sub", "0") or 0)
+        issued_at = int(payload.get("iat", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if user_id <= 0 or issued_at <= 0:
+        return False
+    return int(time.time()) - issued_at >= TOKEN_REFRESH_INTERVAL_SECONDS
+
+
 def looks_like_bot(request: Request) -> bool:
     """认证类端点的机器人粗筛：空 UA 或已知扫描工具 UA 直接拒绝。"""
     ua = (request.headers.get("user-agent") or "").strip().lower()
@@ -303,55 +350,32 @@ def looks_like_bot(request: Request) -> bool:
     return any(marker in ua for marker in BOT_UA_MARKERS)
 
 
-def create_captcha() -> dict:
-    """无状态算术验证码：答案只以带随机盐的哈希形式进入签名令牌。"""
-    a = secrets.randbelow(8) + 2
-    b = secrets.randbelow(8) + 2
-    multiply = secrets.randbelow(2) == 1
-    answer = a * b if multiply else a + b
-    question = f"{a} {'×' if multiply else '+'} {b} = ?"
-    nonce = secrets.token_hex(8)
-    payload = {
-        "nonce": nonce,
-        "exp": int(time.time()) + CAPTCHA_TTL_SECONDS,
-        "ans": hashlib.sha256(f"{nonce}:{answer}".encode("utf-8")).hexdigest(),
-    }
-    body = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    sig = hmac.new(_get_secret(), f"captcha.{body}".encode("utf-8"), hashlib.sha256).digest()
-    return {"captcha_token": f"{body}.{_b64url_encode(sig)}", "question": question}
-
-
-def verify_captcha(token: str, answer: str) -> bool:
-    try:
-        body, sig = (token or "").split(".", 1)
-        expected = hmac.new(_get_secret(), f"captcha.{body}".encode("utf-8"), hashlib.sha256).digest()
-        if not hmac.compare_digest(_b64url_decode(sig), expected):
-            return False
-        payload = json.loads(_b64url_decode(body))
-        if int(payload.get("exp", 0)) < int(time.time()):
-            return False
-        digest = hashlib.sha256(f"{payload.get('nonce')}:{str(answer).strip()}".encode("utf-8")).hexdigest()
-        return hmac.compare_digest(digest, str(payload.get("ans") or ""))
-    except Exception:
-        return False
-
-
-def auth_rate_limited(db: Session, ip_address: str, action: str) -> bool:
+def auth_rate_limited(db: Session, ip_address: str, action: str = "login") -> bool:
     from datetime import datetime, timedelta
 
     from sqlalchemy import func
 
     from .models import AuthAttempt
 
+    normalized_ip = (ip_address or "")[:64]
     since = datetime.now() - timedelta(seconds=AUTH_RATE_LIMIT_WINDOW_SECONDS)
-    total = db.scalar(
-        select(func.count()).select_from(AuthAttempt).where(
-            AuthAttempt.ip_address == (ip_address or "")[:64],
+    last_success_id = db.scalar(
+        select(func.max(AuthAttempt.id)).where(
+            AuthAttempt.ip_address == normalized_ip,
             AuthAttempt.action == action,
-            AuthAttempt.success.is_(False),
+            AuthAttempt.success.is_(True),
             AuthAttempt.created_at >= since,
         )
-    ) or 0
+    )
+    query = select(func.count()).select_from(AuthAttempt).where(
+        AuthAttempt.ip_address == normalized_ip,
+        AuthAttempt.action == action,
+        AuthAttempt.success.is_(False),
+        AuthAttempt.created_at >= since,
+    )
+    if last_success_id is not None:
+        query = query.where(AuthAttempt.id > last_success_id)
+    total = db.scalar(query) or 0
     return int(total) >= AUTH_RATE_LIMIT_MAX_FAILURES
 
 

@@ -56,6 +56,10 @@ export function registerNavigationGuard(router: Router) {
       if (userStore.mustChangePassword && to.path !== DASHBOARD_PATH && to.path !== LOGIN_PATH) {
         return { path: DASHBOARD_PATH, replace: true }
       }
+      const requiredRoles = to.meta?.roles as string[] | undefined
+      if (requiredRoles?.length && !requiredRoles.some(role => userStore.roles.includes(role))) {
+        return { path: "/403", replace: true }
+      }
       return true
     }
     // 否则要重新获取权限信息
@@ -64,6 +68,10 @@ export function registerNavigationGuard(router: Router) {
       // 首次登录强制改密：未改密前禁止导航到主页以外的任何页面，对话框持续拦截。
       if (userStore.mustChangePassword && to.path !== DASHBOARD_PATH) {
         return { path: DASHBOARD_PATH, replace: true }
+      }
+      const requiredRoles = to.meta?.roles as string[] | undefined
+      if (requiredRoles?.length && !requiredRoles.some(role => userStore.roles.includes(role))) {
+        return { path: "/403", replace: true }
       }
       // 注意：角色和权限必须是数组！ 例如: ["admin"] 或 ["permission:page-level"]
       const { roles, permissions } = userStore

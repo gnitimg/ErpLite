@@ -46,6 +46,8 @@ const timelineScroll = ref<HTMLElement>()
 const runs = ref<any[]>([])
 const products = ref<any[]>([])
 const lineCount = ref(1)
+const workingWeekdays = ref<Set<number>>(new Set([1, 2, 3, 4, 5]))
+const calendarExceptions = ref<Map<string, boolean>>(new Map())
 const autoSnap = ref(true)
 const pixelsPerDay = ref(112)
 const pastExtensionDays = ref(30)
@@ -187,13 +189,22 @@ function localDateTime(value: Date) {
 async function load(silent = false) {
   if (!silent) loading.value = true
   try {
-    const [settings, productionRuns, productRows] = await Promise.all([
+    const [settings, productionRuns, productRows, exceptionRows] = await Promise.all([
       api<any>("/api/system/production-settings"),
       api<any[]>("/api/production/runs"),
-      api<any[]>("/api/products")
+      api<any[]>("/api/products"),
+      api<any[]>("/api/system/calendar/exceptions").catch(() => [])
     ])
     lineCount.value = Math.max(Number(settings.line_count || 1), 1)
     autoSnap.value = settings.schedule_auto_snap !== false
+    const days = String(settings.working_weekdays || "1,2,3,4,5")
+      .split(",")
+      .map(token => Number(token.trim()))
+      .filter(n => Number.isInteger(n) && n >= 1 && n <= 7)
+    workingWeekdays.value = new Set(days.length ? days : [1, 2, 3, 4, 5])
+    calendarExceptions.value = new Map(
+      (exceptionRows || []).map((row: any) => [String(row.exception_date), Boolean(row.is_working_day)])
+    )
     runs.value = productionRuns
     products.value = productRows.filter(row => row.active !== false)
   } catch (error: any) {
@@ -297,14 +308,72 @@ function setPointerVisual(run: any, lineSlot: number, rawLeft: number) {
   }
 }
 
+function isWorkingDay(day: Date) {
+  const key = formatDate(day)
+  if (calendarExceptions.value.has(key)) {
+    return Boolean(calendarExceptions.value.get(key))
+  }
+  const isoWeekday = day.getDay() === 0 ? 7 : day.getDay()
+  return workingWeekdays.value.has(isoWeekday)
+}
+
+function nonWorkingDatesForSpan(run: any, plannedStart: Date) {
+  const rate = Math.max(Number(run.effective_daily_capacity || 1), 1e-6)
+  const durationMs = Math.max((Number(run.planned_quantity || 1) / rate) * DAY_MS, 60 * 1000)
+  const end = new Date(plannedStart.getTime() + durationMs - 1000)
+  const dates: string[] = []
+  const cursor = new Date(plannedStart.getFullYear(), plannedStart.getMonth(), plannedStart.getDate())
+  const endDay = new Date(end.getFullYear(), end.getMonth(), end.getDate())
+  while (cursor <= endDay) {
+    if (!isWorkingDay(cursor)) dates.push(formatDate(cursor))
+    cursor.setDate(cursor.getDate() + 1)
+  }
+  return dates
+}
+
+async function returnRunToPending(run: any) {
+  if (run.schedule_locked && run.source_type !== "REPLENISHMENT") {
+    await api(`/api/production/runs/${run.id}/schedule`, { method: "DELETE" })
+  }
+  await load(true)
+  ElMessage.info("已取消保存，该批次已回到待排产列表")
+}
+
 async function saveSchedule(run: any, lineSlot: number, plannedStart: Date) {
+  let allowNonWorking = false
+  const localNonWorking = nonWorkingDatesForSpan(run, plannedStart)
+  if (localNonWorking.length) {
+    try {
+      await ElMessageBox.confirm(
+        `该排期占用节假日/周末时间（${localNonWorking.slice(0, 5).join("、")}），是否保存？`,
+        "节假日/周末排期提醒",
+        {
+          confirmButtonText: "确认保存",
+          cancelButtonText: "不保存，回到待排产列表",
+          type: "warning"
+        }
+      )
+      allowNonWorking = true
+    } catch {
+      try {
+        await returnRunToPending(run)
+      } catch (err: any) {
+        ElMessage.error(err.message)
+      } finally {
+        finishDrag()
+      }
+      return
+    }
+  }
   saving.value = true
   try {
     const updated = await api<any>(`/api/production/runs/${run.id}/schedule`, {
       method: "PUT",
       body: JSON.stringify({
         line_slot: lineSlot,
-        planned_start_at: localDateTime(plannedStart)
+        planned_start_at: localDateTime(plannedStart),
+        check_non_working_days: !allowNonWorking,
+        allow_non_working_days: allowNonWorking
       })
     })
     ElMessage.success(
@@ -315,7 +384,40 @@ async function saveSchedule(run: any, lineSlot: number, plannedStart: Date) {
     }
     await load(true)
   } catch (error: any) {
-    ElMessage.error(error.message)
+    if (error?.status === 409 && error?.detail?.code === "NON_WORKING_DAY_CONFLICT") {
+      try {
+        await ElMessageBox.confirm(
+          error.detail.message || "该排期占用节假日/周末时间，是否保存？",
+          "节假日/周末排期提醒",
+          {
+            confirmButtonText: "确认保存",
+            cancelButtonText: "不保存，回到待排产列表",
+            type: "warning"
+          }
+        )
+        const updated = await api<any>(`/api/production/runs/${run.id}/schedule`, {
+          method: "PUT",
+          body: JSON.stringify({
+            line_slot: lineSlot,
+            planned_start_at: localDateTime(plannedStart),
+            check_non_working_days: false,
+            allow_non_working_days: true
+          })
+        })
+        ElMessage.success(
+          `${run.product_name} 已安排到生产位 ${lineSlot}，开始日期 ${formatDate(updated.planned_start_at)}`
+        )
+        await load(true)
+      } catch (confirmErr: any) {
+        if (confirmErr === "cancel" || confirmErr === "close") {
+          await returnRunToPending(run)
+        } else {
+          ElMessage.error(confirmErr.message)
+        }
+      }
+    } else {
+      ElMessage.error(error.message)
+    }
   } finally {
     saving.value = false
     finishDrag()
@@ -596,6 +698,9 @@ async function createManualPlan() {
   }
   if (!Number(selectedProduct.value?.daily_capacity || 0)) {
     return ElMessage.warning("该产品未设置单机日产能，请先在产品目录中配置")
+  }
+  if (!selectedProduct.value?.bom_components?.length) {
+    return ElMessage.warning("该产品未配置 BOM，不能创建生产计划")
   }
   saving.value = true
   try {

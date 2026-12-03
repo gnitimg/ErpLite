@@ -1,15 +1,14 @@
 from datetime import date, datetime
-from typing import Literal
+import json
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class RegisterPayload(BaseModel):
     username: str = Field(min_length=3, max_length=60)
     password: str = Field(min_length=8, max_length=72)
     display_name: str = Field(default="", max_length=120)
-    captcha_token: str = Field(default="", max_length=512)
-    captcha_answer: str = Field(default="", max_length=16)
     # 蜜罐字段：真人不会填写，机器人自动填表会命中。
     website: str = Field(default="", max_length=255)
 
@@ -308,14 +307,23 @@ class ExternalProcessingSendPayload(BaseModel):
 
 
 class ExternalProcessingReturnPayload(BaseModel):
-    quantity: int = Field(gt=0)
+    quantity: int = Field(default=0, ge=0)
+    scrap_quantity: int = Field(default=0, ge=0)
     occurred_date: date = Field(default_factory=date.today)
     notes: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def validate_positive_total(self):
+        if int(self.quantity or 0) + int(self.scrap_quantity or 0) <= 0:
+            raise ValueError("回厂合格数与报废损耗数之和必须大于 0")
+        return self
 
 
 class ProductionRunSchedulePayload(BaseModel):
     line_slot: int = Field(ge=1, le=100)
     planned_start_at: datetime
+    check_non_working_days: bool = False
+    allow_non_working_days: bool = False
 
 
 class OrderCancelPayload(BaseModel):
@@ -332,6 +340,8 @@ class PurchaseCommitmentPayload(BaseModel):
 
 class PurchaseCommitmentStatusPayload(BaseModel):
     status: Literal["PLANNED", "ARRIVED", "CANCELLED"]
+    receive_stock: bool = False
+    unit_cost: float | None = Field(default=None, ge=0)
 
 
 class CalendarExceptionPayload(BaseModel):
@@ -346,6 +356,45 @@ class PaymentPayload(BaseModel):
     payment_date: date = Field(default_factory=date.today)
     method: Literal["CASH", "TRANSFER", "OTHER"] = "TRANSFER"
     notes: str = Field(default="", max_length=500)
+
+    @field_validator("customer_name")
+    @classmethod
+    def strip_customer_name(cls, value: str):
+        value = value.strip()
+        if not value:
+            raise ValueError("客户名称不能为空")
+        return value
+
+
+MAX_DRAFT_PAYLOAD_BYTES = 65536
+
+
+def _validate_draft_payload_size(value: dict[str, Any]) -> dict[str, Any]:
+    encoded = json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
+    if len(encoded) > MAX_DRAFT_PAYLOAD_BYTES:
+        raise ValueError("草稿数据体积超过 64KB 限制")
+    return value
+
+
+class EntryDraftPayload(BaseModel):
+    entry_type: str = Field(min_length=1, max_length=40)
+    title: str = Field(default="", max_length=255)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("payload")
+    @classmethod
+    def check_payload_size(cls, value: dict[str, Any]):
+        return _validate_draft_payload_size(value)
+
+
+class EntryDraftUpdatePayload(BaseModel):
+    title: str | None = Field(default=None, max_length=255)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("payload")
+    @classmethod
+    def check_payload_size(cls, value: dict[str, Any]):
+        return _validate_draft_payload_size(value)
 
 
 class PaymentAllocationPayload(BaseModel):

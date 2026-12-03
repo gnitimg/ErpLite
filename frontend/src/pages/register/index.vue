@@ -1,23 +1,20 @@
 <script lang="ts" setup>
 import type { FormRules } from "element-plus"
-import { Key, Lock, User } from "@element-plus/icons-vue"
+import { Lock, User } from "@element-plus/icons-vue"
 import { useUserStore } from "@/pinia/stores/user"
-import { getAuthStatusApi, getCaptchaApi, registerApi } from "@/pages/login/apis"
+import { getAuthStatusApi, registerApi } from "@/pages/login/apis"
 
 const router = useRouter()
 const userStore = useUserStore()
 const registerFormRef = useTemplateRef("registerFormRef")
 const loading = ref(false)
 const initialized = ref(true)
-const captchaQuestion = ref("")
-const captchaToken = ref("")
 
 const formData = reactive({
   username: "",
   display_name: "",
   password: "",
   confirm_password: "",
-  captcha_answer: "",
   website: ""
 })
 
@@ -40,21 +37,7 @@ const formRules: FormRules = {
       },
       trigger: "blur"
     }
-  ],
-  captcha_answer: [
-    { required: true, message: "请输入验证码答案", trigger: "blur" }
   ]
-}
-
-async function refreshCaptcha() {
-  try {
-    const { data } = await getCaptchaApi()
-    captchaQuestion.value = data.question
-    captchaToken.value = data.captcha_token
-    formData.captcha_answer = ""
-  } catch {
-    captchaQuestion.value = "加载失败，点击重试"
-  }
 }
 
 onMounted(async () => {
@@ -64,7 +47,6 @@ onMounted(async () => {
   } catch {
     initialized.value = true
   }
-  await refreshCaptcha()
 })
 
 function handleRegister() {
@@ -78,15 +60,11 @@ function handleRegister() {
       username: formData.username,
       password: formData.password,
       display_name: formData.display_name,
-      captcha_token: captchaToken.value,
-      captcha_answer: formData.captcha_answer,
       website: formData.website
     }).then(({ data }) => {
       userStore.setToken(data.token)
       ElMessage.success(data.is_first_admin ? "注册成功，你已成为系统管理员" : "注册成功")
       router.push("/")
-    }).catch(() => {
-      refreshCaptcha()
     }).finally(() => {
       loading.value = false
     })
@@ -121,13 +99,6 @@ function handleRegister() {
           </el-form-item>
           <el-form-item prop="confirm_password">
             <el-input v-model.trim="formData.confirm_password" placeholder="确认密码" type="password" :prefix-icon="Lock" size="large" show-password />
-          </el-form-item>
-          <el-form-item prop="captcha_answer">
-            <el-input v-model.trim="formData.captcha_answer" :placeholder="`验证码：${captchaQuestion}`" type="text" :prefix-icon="Key" size="large">
-              <template #append>
-                <el-button @click="refreshCaptcha">换一题</el-button>
-              </template>
-            </el-input>
           </el-form-item>
           <!-- 蜜罐：真人不可见，机器人自动填表会命中 -->
           <input v-model="formData.website" type="text" name="website" tabindex="-1" autocomplete="off" class="honeypot" aria-hidden="true">

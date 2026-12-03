@@ -90,19 +90,41 @@ class WorkingCalendar:
         return start
 
     def working_span(self, start: datetime, end: datetime) -> float:
-        """[start, end] 之间的生产日数（份额权重用，天粒度近似）。"""
+        """[start, end] 之间的生产日数（按起止时刻精确折算，用于产能权重）。"""
         if end <= start:
             return 0.0
+        if start.date() == end.date():
+            return (
+                max((end - start).total_seconds() / 86400.0, 0.0)
+                if self.is_working_day(start.date())
+                else 0.0
+            )
         total = 0.0
         day = start.date()
         while day <= end.date():
             if self.is_working_day(day):
-                if day == start.date() and day == end.date():
-                    total += max((end - start).total_seconds() / 86400.0, 0.0)
+                if day == start.date():
+                    next_midnight = datetime.combine(day + timedelta(days=1), time.min)
+                    total += max((next_midnight - start).total_seconds() / 86400.0, 0.0)
+                elif day == end.date():
+                    day_start = datetime.combine(day, time.min)
+                    total += max((end - day_start).total_seconds() / 86400.0, 0.0)
                 else:
                     total += 1.0
             day += timedelta(days=1)
         return total
+
+    def non_working_dates_in_span(self, start: datetime, end: datetime) -> list[str]:
+        """返回 [start, end) 跨度内占用的所有周末或节假日日期列表（YYYY-MM-DD）。"""
+        last_moment = end - timedelta(seconds=1) if end > start else start
+        last_day = max(start.date(), last_moment.date())
+        result: list[str] = []
+        day = start.date()
+        while day <= last_day:
+            if not self.is_working_day(day):
+                result.append(day.isoformat())
+            day += timedelta(days=1)
+        return result
 
 
 class MaterialTimeline:
@@ -311,17 +333,13 @@ def rebuild_material_reservations(db: Session) -> None:
     ).all()
     existing = {
         (r.production_run_id, r.part_id): r
-        for r in db.scalars(
-            select(ProductionMaterialReservation).where(
-                ProductionMaterialReservation.status == "ACTIVE"
-            )
-        ).all()
+        for r in db.scalars(select(ProductionMaterialReservation)).all()
     }
     part_stock: dict[int, float] = {}
-    seen_runs: set[int] = set()
+    active_pairs: set[tuple[int, int]] = set()
     for run in runs:
-        seen_runs.add(run.id)
         for component in run.product.bom_components:
+            active_pairs.add((run.id, component.part_id))
             required = float(component.quantity) * int(run.planned_quantity)
             part = component.part
             stock = part_stock.setdefault(part.id, float(part.stock_qty))
@@ -339,14 +357,9 @@ def rebuild_material_reservations(db: Session) -> None:
                 reservation.quantity = allocated
                 reservation.status = "ACTIVE"
             part_stock[part.id] = stock - allocated
-    stale = db.scalars(
-        select(ProductionMaterialReservation).where(
-            ProductionMaterialReservation.status == "ACTIVE",
-            ProductionMaterialReservation.production_run_id.notin_(seen_runs) if seen_runs else True,
-        )
-    ).all()
-    for reservation in stale:
-        reservation.status = "RELEASED"
+    for pair, reservation in existing.items():
+        if reservation.status == "ACTIVE" and pair not in active_pairs:
+            reservation.status = "RELEASED"
     db.flush()
 
 
@@ -569,6 +582,9 @@ def _recalculate_plan_impl(
             )
         ).all()
         if planned_ids:
+            db.execute(delete(ProductionMaterialReservation).where(
+                ProductionMaterialReservation.production_run_id.in_(planned_ids)
+            ))
             db.execute(delete(ProductionAllocation).where(
                 ProductionAllocation.production_run_id.in_(planned_ids)
             ))
@@ -602,10 +618,15 @@ def _recalculate_plan_impl(
     undated_batches: dict[int, float] = defaultdict(float)
     for batch in db.scalars(
         select(ExternalProcessingBatch).where(
-            ExternalProcessingBatch.quantity > ExternalProcessingBatch.returned_quantity
+            ExternalProcessingBatch.quantity
+            > (ExternalProcessingBatch.returned_quantity + ExternalProcessingBatch.scrap_quantity)
         )
     ).all():
-        remaining_qty = float(batch.quantity) - float(batch.returned_quantity or 0)
+        remaining_qty = (
+            float(batch.quantity)
+            - float(batch.returned_quantity or 0)
+            - float(batch.scrap_quantity or 0)
+        )
         if remaining_qty <= 0:
             continue
         if batch.expected_return_at is not None:
@@ -670,6 +691,29 @@ def _recalculate_plan_impl(
     # 新需求，绝不重复创建同产品新批次。已 COMPLETED/CANCELLED/TERMINATED 的
     # 批次不会进入 fixed_runs，天然不算供给。RUNNING 厚版暂无实时进度，按
     # planned_quantity 计。
+    # 清理因退货回库/入库/交货导致的超额旧分配，释放固定批次多余产能给其他需求。
+    active_required_by_line = {
+        line.id: int(line.production_required_quantity or 0)
+        for order in active_orders
+        for line in order.items
+    }
+    kept_by_line: dict[int, int] = defaultdict(int)
+    for run in sorted(fixed_runs, key=lambda row: (row.planned_end_at, row.id)):
+        for allocation in sorted(run.allocations, key=lambda row: row.sequence):
+            cap = max(
+                active_required_by_line.get(allocation.order_item_id, 0)
+                - kept_by_line.get(allocation.order_item_id, 0),
+                0,
+            )
+            if cap <= 0:
+                run.allocations.remove(allocation)
+                db.delete(allocation)
+                continue
+            if int(allocation.quantity) > cap:
+                allocation.quantity = cap
+            kept_by_line[allocation.order_item_id] += int(allocation.quantity)
+    db.flush()
+
     allocated_by_line: dict[int, float] = defaultdict(float)
     for run in fixed_runs:
         for allocation in run.allocations:
@@ -764,6 +808,9 @@ def _recalculate_plan_impl(
         mold_key = (run.product_id, max(int(run.mold_slot or 1), 1))
         mold_available[mold_key] = max(mold_available[mold_key], run.planned_end_at)
 
+    # 先刷新固定批次的物料占用，确保 MaterialTimeline 不会读到已释放或已删 BOM 零件的旧预留。
+    db.flush()
+    rebuild_material_reservations(db)
     # 物料时间轴：run 级预测。现有库存先被最靠前的需求用掉，
     # 后续需求只能等更晚的到货——不再是"一个零件一个全局 ETA"。
     timeline = MaterialTimeline(db, now)
@@ -874,10 +921,20 @@ def _recalculate_plan_impl(
                 demand["line"].estimated_completion_at
             )
             demand["line"].eta_note = note or "按当前产能与资源占用模拟"
+            if product.requires_external_processing:
+                ext_lead = int(product.default_external_lead_days or 0)
+                if ext_lead > 0:
+                    if demand["line"].estimated_completion_at:
+                        demand["line"].estimated_completion_at += timedelta(days=ext_lead)
+                    demand["line"].eta_note = f"{demand['line'].eta_note}；含外协加工周期 {ext_lead} 天"
+                else:
+                    demand["line"].eta_reliable = False
+                    demand["line"].eta_note = f"{demand['line'].eta_note}；含未配置周期的外协加工工序"
 
     # 外协/半成品供给的最终 ETA 合并：一行的完整供给 = 生产部分 + 外协部分，
     # 行 ETA 取两者较晚；含无时间来源的供给（未送出半成品/无预计回厂批次）时
     # 不可靠并给出具体原因。
+    unavailable_set = set(unavailable_products)
     for order in active_orders:
         for line in order.items:
             info = pipeline_info.get(line.id)
@@ -895,7 +952,7 @@ def _recalculate_plan_impl(
                         f"外协在途，预计 {info['eta']:%m-%d} 回厂" if info["eta"] else "外协在途"
                     )
             else:
-                if info["eta"] is not None and (
+                if line.product_id not in unavailable_set and info["eta"] is not None and (
                     line.estimated_completion_at is None or line.estimated_completion_at < info["eta"]
                 ):
                     line.estimated_completion_at = info["eta"]
@@ -989,8 +1046,27 @@ def purchase_requirement_summary(
 ) -> list[dict]:
     """将全部未完成生产需求按 BOM 展开并全局汇总，同一库存只扣一次。"""
     demands = production_demand_summary(db)
+    running_by_product = dict(db.execute(
+        select(
+            ProductionRun.product_id,
+            func.coalesce(func.sum(ProductionAllocation.quantity), 0),
+        )
+        .join(
+            ProductionAllocation,
+            ProductionAllocation.production_run_id == ProductionRun.id,
+        )
+        .where(ProductionRun.status == "RUNNING")
+        .group_by(ProductionRun.product_id)
+    ).all())
     required: dict[int, dict] = {}
     for demand in demands:
+        unissued_demand = max(
+            int(demand["total_production_required"])
+            - int(running_by_product.get(demand["product_id"], 0) or 0),
+            0,
+        )
+        if unissued_demand <= 0:
+            continue
         components = db.scalars(
             select(ProductBomItem)
             .where(ProductBomItem.product_id == demand["product_id"])
@@ -1008,7 +1084,7 @@ def purchase_requirement_summary(
                 "products": [],
             })
             row["total_required"] += (
-                float(component.quantity) * demand["total_production_required"]
+                float(component.quantity) * unissued_demand
             )
             if demand["name"] not in row["products"]:
                 row["products"].append(demand["name"])

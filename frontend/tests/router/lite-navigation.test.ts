@@ -33,10 +33,10 @@ describe("Lite V1 navigation contract", () => {
     expect(visibleTitles).toEqual([
       "总览",
       "销售",
-      "生产",
-      "库存",
-      "出入库",
       "采购",
+      "生产",
+      "出入库",
+      "库存",
       "资料与设置"
     ])
   })

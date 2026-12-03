@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { ElMessage } from "element-plus"
 import { computed, onMounted, reactive, ref } from "vue"
+import { useUserStore } from "@/pinia/stores/user"
 import { api, formatTime, useLiveRefresh } from "./api"
 import { applyPrintSettings, defaultPrintSettings } from "./print"
 import InfoTip from "./components/InfoTip.vue"
+
+const userStore = useUserStore()
+const isAdmin = computed(() => userStore.roles.includes("ADMIN"))
 
 const presets = [
   { value: "A4_LANDSCAPE", label: "A4 横向", width: 297, height: 210 },
@@ -121,10 +125,18 @@ useLiveRefresh(() => load(true))
 <template>
   <div class="erp-page print-settings-page">
     <div class="page-toolbar">
-      <div />
+      <div>
+        <el-alert
+          v-if="!isAdmin"
+          title="仅管理员可修改系统设置（当前为只读模式）"
+          type="info"
+          :closable="false"
+          show-icon
+        />
+      </div>
       <div class="toolbar-right">
         <el-button :loading="loading" @click="() => load()"><el-icon><Refresh /></el-icon>刷新</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
+        <el-button type="primary" :disabled="!isAdmin" :loading="saving" @click="save">保存设置</el-button>
       </div>
     </div>
 
@@ -136,7 +148,7 @@ useLiveRefresh(() => load(true))
             <InfoTip content="设置全局应用于出入库单；打印机驱动的纸张尺寸应保持一致，页面会按宽度等比缩放。" />
           </h3>
         </div>
-        <el-form label-position="top" class="settings-form">
+        <el-form label-position="top" :disabled="!isAdmin" class="settings-form">
           <el-form-item label="常用单据尺寸">
             <el-select :model-value="form.paper_preset" style="width: 100%" @change="choosePreset">
               <el-option v-for="item in presets" :key="item.value" :label="item.label" :value="item.value" />

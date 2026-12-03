@@ -8,7 +8,7 @@ import InfoTip from "./components/InfoTip.vue"
 interface BackupRow {
   filename: string
   created_at: string
-  backup_type: "MANUAL" | "PRE_RESTORE"
+  backup_type: "MANUAL" | "PRE_RESTORE" | "AUTO"
   source_backup?: string | null
   size_bytes: number
   table_counts: Record<string, number>
@@ -18,11 +18,17 @@ interface BackupRow {
 const loading = ref(false)
 const creating = ref(false)
 const restoring = ref("")
+const restoreDialog = ref(false)
+const restoreTarget = ref<BackupRow | null>(null)
+const restoreDownloaded = ref(false)
+const restoreDownloading = ref(false)
+const restoreDownloadedFile = ref("")
+const restoreConfirmInput = ref("")
 const filterDrawer = ref(false)
 const keyword = ref("")
 const rows = ref<BackupRow[]>([])
 const filters = reactive({ backupType: "", dateRange: [] as string[] })
-const typeLabels: Record<string, string> = { MANUAL: "手动备份", PRE_RESTORE: "恢复前自动备份" }
+const typeLabels: Record<string, string> = { MANUAL: "手动备份", PRE_RESTORE: "恢复前自动备份", AUTO: "操作后自动备份" }
 const activeFilterCount = computed(() => Number(Boolean(filters.backupType)) + Number(filters.dateRange.length === 2))
 const totalSize = computed(() => rows.value.reduce((sum, row) => sum + row.size_bytes, 0))
 const latestBackup = computed(() => rows.value[0])
@@ -81,28 +87,49 @@ async function download(row: any) {
   }
 }
 
-async function restore(row: any) {
+function openRestoreDialog(row: any) {
+  restoreTarget.value = row as BackupRow
+  restoreDownloaded.value = false
+  restoreDownloading.value = false
+  restoreDownloadedFile.value = ""
+  restoreConfirmInput.value = ""
+  restoreDialog.value = true
+}
+
+async function downloadBeforeRestore() {
+  if (!restoreTarget.value) return
+  restoreDownloading.value = true
   try {
-    const { value } = await ElMessageBox.prompt(
-      `恢复会用该快照覆盖当前业务数据。系统会先自动备份当前数据；请输入完整文件名确认：${row.filename}`,
-      "确认恢复数据",
-      {
-        type: "warning",
-        confirmButtonText: "确认恢复",
-        cancelButtonText: "取消",
-        inputPlaceholder: row.filename,
-        inputValidator: value => value === row.filename || "输入的文件名不一致"
-      }
-    )
-    restoring.value = row.filename
-    const result = await api(`/api/backups/${encodeURIComponent(row.filename)}/restore`, {
+    const currentSnapshot: BackupRow = await api("/api/backups", { method: "POST" })
+    await download(currentSnapshot)
+    restoreDownloadedFile.value = currentSnapshot.filename
+    restoreDownloaded.value = true
+    ElMessage.success(`当前数据快照已下载到本地：${currentSnapshot.filename}`)
+    await load(true)
+  } catch (error: any) {
+    ElMessage.error(error.message || "下载当前数据失败，暂不可执行回退")
+  } finally {
+    restoreDownloading.value = false
+  }
+}
+
+async function confirmRestore() {
+  if (!restoreTarget.value || !restoreDownloaded.value) return
+  if (restoreConfirmInput.value.trim() !== restoreTarget.value.filename) {
+    return ElMessage.warning("输入的目标备份文件名不一致")
+  }
+  const target = restoreTarget.value
+  restoring.value = target.filename
+  try {
+    const result = await api(`/api/backups/${encodeURIComponent(target.filename)}/restore`, {
       method: "POST",
-      body: JSON.stringify({ confirm_filename: value })
+      body: JSON.stringify({ confirm_filename: restoreConfirmInput.value.trim() })
     })
-    ElMessage.success(`数据已恢复；恢复前快照：${result.safety_backup.filename}`)
+    restoreDialog.value = false
+    ElMessage.success(`数据已回退恢复；恢复前快照：${result.safety_backup.filename}`)
     await load()
   } catch (error: any) {
-    if (error !== "cancel" && error !== "close") ElMessage.error(error.message)
+    ElMessage.error(error.message)
   } finally {
     restoring.value = ""
   }
@@ -131,7 +158,7 @@ useLiveRefresh(() => load(true))
           </div><div class="metric-value">
             {{ rows.length }}
           </div><div class="metric-note">
-            本机保存的数据快照
+            自动与手动保存的数据快照
           </div>
         </div><div class="metric-icon">
           <el-icon><FolderOpened /></el-icon>
@@ -174,20 +201,20 @@ useLiveRefresh(() => load(true))
       <div class="card-head">
         <h3>
           数据备份
-          <InfoTip content="备份保存在项目 backups 目录并可下载留存。恢复会覆盖当前数据，但系统会先自动生成安全快照。" />
+          <InfoTip content="每次业务写操作成功后会自动生成操作后快照（默认保留最近 50 份），也可手动创建并下载留存。恢复会覆盖当前数据，但系统会先自动生成安全快照。" />
         </h3>
       </div>
       <el-table v-loading="loading" :data="filteredRows" row-key="filename" empty-text="暂无符合条件的数据备份">
         <el-table-column label="备份文件" min-width="310">
           <template #default="{ row }">
             <div class="sku-cell">
-              <strong class="mono">{{ row.filename }}</strong><span v-if="row.source_backup">恢复目标：{{ row.source_backup }}</span><span v-else>完整业务数据快照</span>
+              <strong class="mono">{{ row.filename }}</strong><span v-if="row.backup_type === 'PRE_RESTORE' && row.source_backup">恢复目标：{{ row.source_backup }}</span><span v-else-if="row.backup_type === 'AUTO' && row.source_backup">触发操作：{{ row.source_backup }}</span><span v-else>完整业务数据快照</span>
             </div>
           </template>
         </el-table-column>
         <el-table-column label="类型" width="145">
           <template #default="{ row }">
-            <el-tag :type="row.backup_type === 'PRE_RESTORE' ? 'warning' : 'success'" effect="light" size="small">
+            <el-tag :type="row.backup_type === 'PRE_RESTORE' ? 'warning' : row.backup_type === 'AUTO' ? 'info' : 'success'" effect="light" size="small">
               {{ typeLabels[row.backup_type] || row.backup_type }}
             </el-tag>
           </template>
@@ -211,8 +238,8 @@ useLiveRefresh(() => load(true))
           <template #default="{ row }">
             <el-button link type="primary" @click="download(row)">
               下载
-            </el-button><el-button link type="danger" :loading="restoring === row.filename" @click="restore(row)">
-              恢复
+            </el-button><el-button link type="danger" :loading="restoring === row.filename" @click="openRestoreDialog(row)">
+              回退恢复
             </el-button>
           </template>
         </el-table-column>
@@ -223,7 +250,7 @@ useLiveRefresh(() => load(true))
       <el-form label-position="top">
         <el-form-item label="备份类型">
           <el-select v-model="filters.backupType" clearable placeholder="全部类型" style="width:100%">
-            <el-option label="手动备份" value="MANUAL" /><el-option label="恢复前自动备份" value="PRE_RESTORE" />
+            <el-option label="手动备份" value="MANUAL" /><el-option label="操作后自动备份" value="AUTO" /><el-option label="恢复前自动备份" value="PRE_RESTORE" />
           </el-select>
         </el-form-item>
         <el-form-item label="创建日期">
@@ -246,5 +273,59 @@ useLiveRefresh(() => load(true))
         </div>
       </el-form>
     </el-drawer>
+
+    <el-dialog v-model="restoreDialog" title="管理员数据库回退确认" width="min(520px, 92vw)" destroy-on-close>
+      <div v-if="restoreTarget" style="display:flex;flex-direction:column;gap:14px">
+        <el-alert
+          type="warning"
+          :closable="false"
+          show-icon
+          title="高危操作：回退将用历史快照覆盖当前全部业务数据"
+          description="为防止误覆盖，请先点击下方按钮把当前最新数据下载到本地留存，再输入目标文件名确认回退。"
+        />
+        <div class="restore-step">
+          <div style="font-weight:600;margin-bottom:6px">
+            第一步：下载当前数据到本地（必选）
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <el-button type="primary" :loading="restoreDownloading" @click="downloadBeforeRestore">
+              <el-icon><Download /></el-icon>{{ restoreDownloaded ? '重新下载当前数据' : '下载当前数据到本地' }}
+            </el-button>
+            <el-tag v-if="restoreDownloaded" type="success" effect="light">
+              已下载：{{ restoreDownloadedFile }}
+            </el-tag>
+            <el-tag v-else type="info" effect="plain">
+              尚未下载
+            </el-tag>
+          </div>
+        </div>
+        <div class="restore-step">
+          <div style="font-weight:600;margin-bottom:6px">
+            第二步：输入目标快照文件名并确认回退
+          </div>
+          <div style="font-size:12px;color:var(--el-text-color-secondary);margin-bottom:6px">
+            目标文件：<span class="mono">{{ restoreTarget.filename }}</span>
+          </div>
+          <el-input
+            v-model.trim="restoreConfirmInput"
+            :disabled="!restoreDownloaded"
+            :placeholder="restoreDownloaded ? restoreTarget.filename : '请先完成第一步下载当前数据到本地'"
+          />
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="restoreDialog = false">
+          取消
+        </el-button>
+        <el-button
+          type="danger"
+          :disabled="!restoreDownloaded || restoreConfirmInput.trim() !== restoreTarget?.filename"
+          :loading="Boolean(restoreTarget && restoring === restoreTarget.filename)"
+          @click="confirmRestore"
+        >
+          确认回退恢复
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>

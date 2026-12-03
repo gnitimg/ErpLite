@@ -3,6 +3,7 @@ import { ElMessage } from "element-plus"
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { api, money, qty, useLiveRefresh } from "./api"
+import DraftUndoBar, { type DraftRecord } from "./components/DraftUndoBar.vue"
 import QuantityInput from "./components/QuantityInput.vue"
 import PrintBrandHeader from "./components/PrintBrandHeader.vue"
 import { printWithSavedSize } from "./print"
@@ -20,23 +21,29 @@ const props = withDefaults(defineProps<{
   embedded?: boolean
   initialDirection?: Direction
   initialOrderId?: number
+  initialDraft?: DraftRecord | null
 }>(), {
   embedded: false,
   initialDirection: "INBOUND",
-  initialOrderId: 0
+  initialOrderId: 0,
+  initialDraft: null
 })
 const emit = defineEmits<{
   saved: [payload: { direction: Direction, scope: string, keyword: string }]
   view: [payload: { direction: Direction, scope: string, keyword: string }]
+  draftSaved: []
 }>()
 
 const route = useRoute()
 const router = useRouter()
 const saving = ref(false)
+const savingDraft = ref(false)
 const loading = ref(false)
 const successDialog = ref(false)
 const savedDirection = ref<Direction | null>(null)
 const savedDocumentNo = ref("")
+const currentDraftId = ref<number | null>(null)
+const draftBarRef = ref<InstanceType<typeof DraftUndoBar> | null>(null)
 const inventory = ref<any[]>([])
 const linkedOrder = ref<any>(null)
 const documentNo = ref("提交后自动生成")
@@ -180,7 +187,71 @@ function applyOrder(order: any) {
       ),
       unit_price: Number(line.unit_price || 0)
     }))
-  if (!form.items.length) addLine()
+    .filter((line: DocumentLine) => line.quantity > 0)
+  if (!form.items.length) {
+    ElMessage.warning("该订单当前没有已预留可出库的库存，请先确认备货后再出库")
+    addLine()
+  }
+}
+
+async function applyDraft(draft: DraftRecord) {
+  documentNo.value = "提交后自动生成"
+  currentDraftId.value = draft.id
+  const p = draft.payload || {}
+  if (draft.entry_type === "ORDER_SHIP") {
+    const targetOrderId = Number(p.order_id || 0)
+    if (targetOrderId > 0) {
+      try {
+        linkedOrder.value = await api(`/api/orders/${targetOrderId}`)
+      } catch (error: any) {
+        ElMessage.error(error.message)
+      }
+    } else {
+      linkedOrder.value = null
+    }
+    direction.value = "OUTBOUND"
+    form.counterparty_name = p.counterparty_name || linkedOrder.value?.customer_name || ""
+    form.counterparty_phone = p.counterparty_phone || linkedOrder.value?.customer_phone || ""
+    form.counterparty_address = p.counterparty_address || linkedOrder.value?.customer_address || ""
+    form.occurred_date = p.occurred_date || today()
+    form.operator = p.operator || ""
+    form.notes = p.notes || ""
+    if (Array.isArray(p.items) && p.items.length) {
+      form.items = p.items.map((line: any) => {
+        const orderLine = linkedOrder.value?.items?.find(
+          (candidate: any) => Number(candidate.id) === Number(line.order_item_id)
+        )
+        return {
+          item_id: orderLine ? Number(orderLine.product_id) : (line.item_id ? Number(line.item_id) : undefined),
+          order_item_id: line.order_item_id ? Number(line.order_item_id) : undefined,
+          quantity: Number(line.quantity || 1),
+          unit_price: Number(line.unit_price ?? orderLine?.unit_price ?? 0)
+        }
+      })
+    } else if (p.ship_all && linkedOrder.value) {
+      applyOrder(linkedOrder.value)
+      currentDraftId.value = draft.id
+    } else {
+      form.items = []
+      addLine()
+    }
+  } else {
+    linkedOrder.value = null
+    direction.value = p.direction === "OUTBOUND" ? "OUTBOUND" : "INBOUND"
+    form.counterparty_name = p.counterparty_name || ""
+    form.counterparty_phone = p.counterparty_phone || ""
+    form.counterparty_address = p.counterparty_address || ""
+    form.occurred_date = p.occurred_date || today()
+    form.operator = p.operator || ""
+    form.notes = p.notes || ""
+    form.items = (Array.isArray(p.items) ? p.items : []).map((line: any) => ({
+      item_id: line.item_id ? Number(line.item_id) : undefined,
+      quantity: Number(line.quantity || 1),
+      unit_price: Number(line.unit_price || 0)
+    }))
+    if (!form.items.length) addLine()
+  }
+  ensureMinLines()
 }
 
 async function loadInventory(silent = false) {
@@ -196,7 +267,26 @@ async function loadInventory(silent = false) {
 
 async function initialise() {
   await loadInventory()
-  if (orderId.value) {
+  if (props.initialDraft) {
+    await applyDraft(props.initialDraft)
+  } else if (!props.embedded && route.query.draft_id) {
+    const draftId = Number(route.query.draft_id)
+    if (Number.isInteger(draftId) && draftId > 0) {
+      try {
+        const drafts = await api<DraftRecord[]>("/api/drafts?entry_type=STOCK_DOCUMENT,ORDER_SHIP&include_submitted=false")
+        const found = drafts.find(item => item.id === draftId)
+        if (found) {
+          await applyDraft(found)
+        } else {
+          ElMessage.warning(`未找到草稿 #${draftId}`)
+          addLine()
+        }
+      } catch (error: any) {
+        ElMessage.error(error.message)
+        addLine()
+      }
+    }
+  } else if (orderId.value) {
     try {
       applyOrder(await api(`/api/orders/${orderId.value}`))
     } catch (error: any) {
@@ -230,13 +320,96 @@ function validateLines() {
   return lines
 }
 
+function buildDraftTitle(lines: DocumentLine[]) {
+  if (linkedOrder.value) {
+    return `订单出库 ${linkedOrder.value.order_no}${form.counterparty_name ? ` · ${form.counterparty_name}` : ""}`
+  }
+  const label = direction.value === "INBOUND" ? "入库单" : "出库单"
+  return `${label}${form.counterparty_name ? ` · ${form.counterparty_name}` : ""}（${lines.length} 项）`
+}
+
+function buildSubmitPayload(lines: DocumentLine[]) {
+  if (linkedOrder.value) {
+    return {
+      order_id: linkedOrder.value.id,
+      items: lines.map(line => ({
+        order_item_id: line.order_item_id,
+        quantity: Number(line.quantity),
+        unit_price: Number(line.unit_price || 0)
+      })),
+      counterparty_name: form.counterparty_name,
+      counterparty_phone: form.counterparty_phone,
+      counterparty_address: form.counterparty_address,
+      occurred_date: form.occurred_date,
+      operator: form.operator,
+      notes: form.notes
+    }
+  }
+  return {
+    direction: direction.value,
+    counterparty_name: form.counterparty_name,
+    counterparty_phone: form.counterparty_phone,
+    counterparty_address: form.counterparty_address,
+    occurred_date: form.occurred_date,
+    operator: form.operator,
+    notes: form.notes,
+    items: lines.map(line => ({
+      item_id: line.item_id,
+      quantity: Number(line.quantity),
+      unit_price: Number(line.unit_price || 0)
+    }))
+  }
+}
+
+async function saveDraft() {
+  const lines = validateLines()
+  if (!lines) return
+  savingDraft.value = true
+  try {
+    const entryType = linkedOrder.value || orderId.value ? "ORDER_SHIP" : "STOCK_DOCUMENT"
+    const draftTitle = buildDraftTitle(lines)
+    const payload = buildSubmitPayload(lines)
+    if (currentDraftId.value) {
+      await api(`/api/drafts/${currentDraftId.value}`, {
+        method: "PUT",
+        body: JSON.stringify({ title: draftTitle, payload })
+      })
+    } else {
+      const created = await api<DraftRecord>("/api/drafts", {
+        method: "POST",
+        body: JSON.stringify({ entry_type: entryType, title: draftTitle, payload })
+      })
+      currentDraftId.value = created.id
+    }
+    ElMessage.success("草稿已保存")
+    draftBarRef.value?.reload()
+    emit("draftSaved")
+  } catch (error: any) {
+    ElMessage.error(error.message)
+  } finally {
+    savingDraft.value = false
+  }
+}
+
 async function submit() {
   const lines = validateLines()
   if (!lines) return
   saving.value = true
   try {
     let result: any
-    if (linkedOrder.value) {
+    if (currentDraftId.value) {
+      const draftTitle = buildDraftTitle(lines)
+      const payload = buildSubmitPayload(lines)
+      await api(`/api/drafts/${currentDraftId.value}`, {
+        method: "PUT",
+        body: JSON.stringify({ title: draftTitle, payload })
+      })
+      const submitted = await api<{ result: any }>(`/api/drafts/${currentDraftId.value}/submit`, {
+        method: "POST"
+      })
+      result = submitted.result
+      currentDraftId.value = null
+    } else if (linkedOrder.value) {
       result = await api(`/api/orders/${linkedOrder.value.id}/ship`, {
         method: "POST",
         body: JSON.stringify({
@@ -256,20 +429,7 @@ async function submit() {
     } else {
       result = await api("/api/stock/documents", {
         method: "POST",
-        body: JSON.stringify({
-          direction: direction.value,
-          counterparty_name: form.counterparty_name,
-          counterparty_phone: form.counterparty_phone,
-          counterparty_address: form.counterparty_address,
-          occurred_date: form.occurred_date,
-          operator: form.operator,
-          notes: form.notes,
-          items: lines.map(line => ({
-            item_id: line.item_id,
-            quantity: Number(line.quantity),
-            unit_price: Number(line.unit_price || 0)
-          }))
-        })
+        body: JSON.stringify(buildSubmitPayload(lines))
       })
     }
     documentNo.value = result.transaction_no
@@ -277,12 +437,21 @@ async function submit() {
     savedDirection.value = direction.value
     successDialog.value = true
     await loadInventory(true)
+    draftBarRef.value?.reload()
     emit("saved", savedPayload())
   } catch (error: any) {
     ElMessage.error(error.message)
   } finally {
     saving.value = false
   }
+}
+
+async function onDraftUndone() {
+  await loadInventory(true)
+}
+
+async function onDraftSubmitted() {
+  await loadInventory(true)
 }
 
 function viewDocument() {
@@ -328,6 +497,15 @@ useLiveRefresh(() => loadInventory(true))
     :class="['stock-document-page', { 'erp-page': !embedded, embedded }]"
     v-loading="loading"
   >
+    <DraftUndoBar
+      v-if="!embedded"
+      ref="draftBarRef"
+      class="no-print"
+      :entry-types="['STOCK_DOCUMENT', 'ORDER_SHIP']"
+      @edit-draft="applyDraft"
+      @undone="onDraftUndone"
+      @submitted="onDraftSubmitted"
+    />
     <section class="content-card document-card">
       <header v-if="!embedded || linkedOrder" class="card-head document-card-head">
         <div>
@@ -477,6 +655,13 @@ useLiveRefresh(() => loadInventory(true))
       <footer class="document-actions no-print">
         <el-button v-if="documentNo !== '提交后自动生成'" @click="viewDocument">查看已保存单据</el-button>
         <el-button v-if="documentNo !== '提交后自动生成'" @click="printDocument">打印{{ title }}</el-button>
+        <el-button
+          v-if="documentNo === '提交后自动生成'"
+          :loading="savingDraft"
+          @click="saveDraft"
+        >
+          存为草稿
+        </el-button>
         <el-button
           v-if="documentNo === '提交后自动生成'"
           type="primary"

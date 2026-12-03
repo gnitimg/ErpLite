@@ -1,3 +1,4 @@
+import { messageData, notifyData, todoData } from "@@/components/Notify/data"
 import Notify from "@@/components/Notify/index.vue"
 import List from "@@/components/Notify/List.vue"
 import { shallowMount } from "@vue/test-utils"
@@ -7,6 +8,12 @@ describe("notify", () => {
   it("正常渲染", () => {
     const wrapper = shallowMount(Notify)
     expect(wrapper.classes("notify")).toBe(true)
+  })
+
+  it("不包含占位消息数据", () => {
+    expect(notifyData).toHaveLength(0)
+    expect(messageData).toHaveLength(0)
+    expect(todoData).toHaveLength(0)
   })
 })
 

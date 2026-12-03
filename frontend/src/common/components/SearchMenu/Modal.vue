@@ -4,6 +4,7 @@ import { useDevice } from "@@/composables/useDevice"
 import { isExternal } from "@@/utils/validate"
 import { cloneDeep, debounce } from "lodash-es"
 import { usePermissionStore } from "@/pinia/stores/permission"
+import { useUserStore } from "@/pinia/stores/user"
 import Footer from "./Footer.vue"
 import Result from "./Result.vue"
 
@@ -32,8 +33,18 @@ const isPressUpOrDown = ref<boolean>(false)
 /** 控制搜索对话框宽度 */
 const modalWidth = computed(() => (isMobile.value ? "80vw" : "40vw"))
 
-/** 树形菜单 */
+/** 树形菜单（仅保留可见且当前角色有权访问的菜单） */
+const userStore = useUserStore()
 const menus = computed(() => cloneDeep(usePermissionStore().routes))
+
+function hasRouteAccess(route: RouteRecordRaw) {
+  if (route.meta?.hidden) return false
+  const requiredRoles = route.meta?.roles as string[] | undefined
+  if (requiredRoles?.length) {
+    return requiredRoles.some(role => userStore.roles.includes(role))
+  }
+  return true
+}
 
 /** 搜索（防抖） */
 const handleSearch = debounce(() => {
@@ -48,6 +59,7 @@ const handleSearch = debounce(() => {
 /** 将树形菜单扁平化为一维数组，用于菜单搜索 */
 function flatTree(arr: RouteRecordRaw[], result: RouteRecordRaw[] = []) {
   arr.forEach((item) => {
+    if (!hasRouteAccess(item)) return
     result.push(item)
     item.children && flatTree(item.children, result)
   })
