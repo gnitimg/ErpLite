@@ -9,7 +9,7 @@ import sys
 from typing import Literal
 
 # Vercel 保留 TZ 环境变量名，运行时默认为 UTC；业务时间按上海时区，在代码内固定
-os.environ.setdefault("TZ", "Asia/Shanghai")
+os.environ["TZ"] = "Asia/Shanghai"
 try:
     import time as _time
 
