@@ -13,13 +13,3 @@ dependencies = [
   "alembic==1.16.5",
   "certifi==2025.10.5",
 ]
-
-[tool.vercel]
-entrypoint = "backend.app.main:app"
-
-[tool.vercel.scripts]
-build = "bash scripts/vercel-build.sh"
-
-[tool.vercel.fastapi.static]
-cdn = true
-exclude = true
