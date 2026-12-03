@@ -58,7 +58,18 @@ def resolve_database_url() -> str:
 DATABASE_URL = resolve_database_url()
 
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args, future=True, pool_pre_ping=True, pool_recycle=1800)
+if not DATABASE_URL.startswith("sqlite") and _enabled("ERP_DB_SSL"):
+    # TiDB Cloud 等托管 MySQL 强制 TLS；用 certifi 的 CA 包校验证书。
+    import certifi
+
+    connect_args = {"ssl": {"ca": certifi.where()}}
+if _enabled("ERP_DB_POOL_NULL") and not DATABASE_URL.startswith("sqlite"):
+    # Serverless 多实例下用 NullPool，避免连接池打满托管数据库连接数。
+    from sqlalchemy.pool import NullPool
+
+    engine = create_engine(DATABASE_URL, connect_args=connect_args, future=True, poolclass=NullPool)
+else:
+    engine = create_engine(DATABASE_URL, connect_args=connect_args, future=True, pool_pre_ping=True, pool_recycle=1800)
 
 if DATABASE_URL.startswith("sqlite"):
     @event.listens_for(engine, "connect")

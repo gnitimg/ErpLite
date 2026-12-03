@@ -47,6 +47,13 @@ export const constantRoutes: RouteRecordRaw[] = [
     }
   },
   {
+    path: "/register",
+    component: () => import("@/pages/register/index.vue"),
+    meta: {
+      hidden: true
+    }
+  },
+  {
     path: "/appearance",
     component: Layouts,
     meta: { hidden: true },

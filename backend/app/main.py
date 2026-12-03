@@ -25,8 +25,10 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from .backup import (
     BackupError,
     BackupRestoreError,
+    backup_storage_mode,
     create_backup_archive,
     list_backup_archives,
+    read_backup_bytes,
     resolve_backup_file,
     restore_backup_archive,
 )
@@ -65,6 +67,7 @@ from .schemas import (
     ExternalProcessingReturnPayload,
     ExternalProcessingSendPayload,
     LoginPayload,
+    RegisterPayload,
     ManualProductionRunPayload,
     NavigationSettingsPayload,
     OrderCancelPayload,
@@ -129,19 +132,24 @@ from .services import (
 )
 from .auth import (
     EMERGENCY_TOKEN_TTL_SECONDS,
+    auth_rate_limited,
     authenticated_username,
+    create_captcha,
     create_access_token,
     current_role_for,
     emergency_admin_credentials,
     emergency_token_still_valid,
     extract_token,
     load_user,
+    looks_like_bot,
     matches_emergency_admin,
+    record_auth_attempt,
     require_admin,
     require_user,
     required_role_for,
     role_allows,
     validate_auth_config,
+    verify_captcha,
     verify_token,
 )
 
@@ -166,9 +174,19 @@ async def lifespan(_app: FastAPI):
     # 生产环境缺少 JWT 密钥等致命鉴权配置时，拒绝启动。
     validate_auth_config()
     try:
+        if os.getenv("ERP_RUN_MIGRATIONS", "1").strip().lower() in {"0", "false", "no"}:
+            # Serverless：迁移在部署时一次性执行，运行时只探活，避免多实例并发迁移。
+            from sqlalchemy import text as _text
+
+            with SessionLocal() as db:
+                db.execute(_text("SELECT 1"))
+            _app.state.database_ready = True
+            yield
+            return
         run_migrations()
         with SessionLocal() as db:
-            ensure_default_admin(db)
+            if os.getenv("ERP_DISABLE_DEFAULT_ADMIN", "").strip() != "1":
+                ensure_default_admin(db)
             if os.getenv("ERP_SEED_DEMO", "0").strip().lower() in {"1", "true", "yes"}:
                 seed_demo(db)
             # 迁移后的旧订单、预留和自动排期也必须立即回到同一业务事实。
@@ -566,8 +584,96 @@ async def data_change_events(request: Request):
     )
 
 
+@app.get("/api/version")
+def data_version(db: Session = Depends(get_db)):
+    """轮询式实时刷新信号（Serverless 下替代 SSE）：返回操作日志最大序号。"""
+    from sqlalchemy import func as _func
+
+    version = db.scalar(select(_func.max(OperationLog.id))) or 0
+    return {"version": int(version)}
+
+
+@app.get("/api/v1/auth/status")
+def auth_status(db: Session = Depends(get_db)):
+    """公开：系统是否已初始化（用户表非空）。前端据此决定先展示注册页还是登录页。"""
+    from sqlalchemy import func as _func
+
+    count = db.scalar(select(_func.count()).select_from(User)) or 0
+    return {"code": 0, "data": {"initialized": count > 0, "registration_open": True}, "message": "success"}
+
+
+@app.get("/api/v1/auth/captcha")
+def auth_captcha(request: Request):
+    if looks_like_bot(request):
+        raise HTTPException(403, "请求被拒绝")
+    return {"code": 0, "data": create_captcha(), "message": "success"}
+
+
+@app.post("/api/v1/auth/register", status_code=201)
+def register(payload: RegisterPayload, request: Request, db: Session = Depends(get_db)):
+    """公开注册：第一个用户自动成为管理员，后续用户默认为普通用户（OPERATOR）。
+
+    防机器人：蜜罐字段、算术验证码、按 IP 失败限流、扫描器 UA 拒绝。
+    """
+    ip = client_ip(request)
+    if looks_like_bot(request) or payload.website.strip():
+        record_auth_attempt(db, ip, "register", payload.username, False)
+        raise HTTPException(403, "请求被拒绝")
+    if auth_rate_limited(db, ip, "register"):
+        raise HTTPException(429, "尝试次数过多，请稍后再试")
+    if not verify_captcha(payload.captcha_token, payload.captcha_answer):
+        record_auth_attempt(db, ip, "register", payload.username, False)
+        raise HTTPException(400, "验证码不正确或已过期，请刷新后重试")
+    if not password_strength_ok(payload.password):
+        record_auth_attempt(db, ip, "register", payload.username, False)
+        raise HTTPException(400, "密码强度不足：需 8 位以上且同时包含字母与数字")
+    username = payload.username.strip()
+    # MySQL 下用命名锁串行化“首个用户”判定，避免并发注册同时成为管理员。
+    locked = False
+    if db.bind is not None and db.bind.dialect.name == "mysql":
+        locked = bool(db.scalar(text("SELECT GET_LOCK('erp_register', 5)")))
+    try:
+        from sqlalchemy import func as _func
+
+        count = db.scalar(select(_func.count()).select_from(User)) or 0
+        role = "ADMIN" if count == 0 else "OPERATOR"
+        existing = db.scalar(select(User.id).where(User.username == username))
+        if existing:
+            record_auth_attempt(db, ip, "register", username, False)
+            raise HTTPException(409, "用户名已被注册")
+        user = User(
+            username=username,
+            password_hash=hash_password(payload.password),
+            display_name=payload.display_name.strip() or username,
+            role=role,
+            active=True,
+            must_change_password=False,
+        )
+        db.add(user)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            record_auth_attempt(db, ip, "register", username, False)
+            raise HTTPException(409, "用户名已被注册")
+        db.refresh(user)
+    finally:
+        if locked:
+            db.execute(text("SELECT RELEASE_LOCK('erp_register')"))
+            db.commit()
+    record_auth_attempt(db, ip, "register", username, True)
+    token = create_access_token(user.id, user.username, user.role, user.display_name or user.username)
+    return {"code": 0, "data": {"token": token, "username": user.username, "display_name": user.display_name, "role": user.role, "is_first_admin": role == "ADMIN"}, "message": "success"}
+
+
 @app.post("/api/v1/auth/login")
 def login(payload: LoginPayload, request: Request, db: Session = Depends(get_db)):
+    ip = client_ip(request)
+    if looks_like_bot(request):
+        record_auth_attempt(db, ip, "login", payload.username, False)
+        raise HTTPException(403, "请求被拒绝")
+    if auth_rate_limited(db, ip, "login"):
+        raise HTTPException(429, "尝试次数过多，请稍后再试")
     user = db.scalar(
         select(User).where(User.username == payload.username.strip(), User.active.is_(True))
     )
@@ -596,6 +702,7 @@ def login(payload: LoginPayload, request: Request, db: Session = Depends(get_db)
         # 应急令牌只活 2 小时；网关会在每次请求时确认开关仍然开启。
         token = create_access_token(0, credentials[0], "ADMIN", "应急管理员", ttl_seconds=EMERGENCY_TOKEN_TTL_SECONDS)
         return {"code": 0, "data": {"token": token, "username": credentials[0], "display_name": "应急管理员", "role": "ADMIN"}, "message": "success"}
+    record_auth_attempt(db, ip, "login", payload.username, False)
     raise HTTPException(401, "用户名或密码错误")
 
 
@@ -3578,9 +3685,9 @@ def audit_primary_stock(db: Session = Depends(get_db)):
 
 
 @app.get("/api/backups")
-def backups(request: Request):
+def backups(request: Request, db: Session = Depends(get_db)):
     require_admin(request)
-    return list_backup_archives()
+    return list_backup_archives(db)
 
 
 def receivable_dict(row: Receivable) -> dict:
@@ -3939,8 +4046,18 @@ def create_backup(request: Request, db: Session = Depends(get_db)):
 
 
 @app.get("/api/backups/{filename}/download")
-def download_backup(filename: str, request: Request):
+def download_backup(filename: str, request: Request, db: Session = Depends(get_db)):
     require_admin(request)
+    if backup_storage_mode() == "db":
+        try:
+            data = read_backup_bytes(db, filename)
+        except BackupError as error:
+            raise HTTPException(400, str(error)) from error
+        except FileNotFoundError as error:
+            raise HTTPException(404, "备份文件不存在") from error
+        from fastapi.responses import Response as _Response
+
+        return _Response(content=data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
     try:
         path = resolve_backup_file(filename)
     except BackupError as error:
@@ -3956,8 +4073,11 @@ def restore_backup(filename: str, payload: BackupRestorePayload, request: Reques
     if payload.confirm_filename != filename:
         raise HTTPException(400, "确认文件名与待恢复备份不一致")
     try:
-        path = resolve_backup_file(filename)
-        result = restore_backup_archive(db, path)
+        if backup_storage_mode() == "db":
+            result = restore_backup_archive(db, filename)
+        else:
+            path = resolve_backup_file(filename)
+            result = restore_backup_archive(db, path)
         request.state.audit_target = filename
         request.state.audit_detail = f"backup={filename}; stage=COMPLETED"
         request.state.audit_summary = f"备份 {filename} 恢复成功，派生状态已重建并通过校验"
@@ -3973,6 +4093,30 @@ def restore_backup(filename: str, payload: BackupRestorePayload, request: Reques
         raise HTTPException(500, str(error)) from error
 
 
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    # 内部 ERP 不允许被搜索引擎与机器人抓取索引。
+    response.headers.setdefault("X-Robots-Tag", "noindex, nofollow, noarchive")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    return response
+
+
+@app.get("/robots.txt", include_in_schema=False)
+def robots_txt():
+    from fastapi.responses import PlainTextResponse
+
+    return PlainTextResponse("User-agent: *\nDisallow: /\n")
+
+
+SCAN_PATH_PREFIXES = (
+    ".env", ".git", "wp-admin", "wp-login", "wp-content", "phpmyadmin",
+    "adminer", ".aws", "config.php", "xmlrpc.php", "vendor/", "cgi-bin",
+)
+
+
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 ASSETS_DIR = FRONTEND_DIST / "assets"
 if ASSETS_DIR.exists():
@@ -3983,6 +4127,8 @@ if ASSETS_DIR.exists():
 def frontend(full_path: str):
     if full_path.startswith("api/"):
         raise HTTPException(404, "API endpoint not found")
+    if full_path.lower().startswith(SCAN_PATH_PREFIXES):
+        raise HTTPException(404, "Not found")
     index = FRONTEND_DIST / "index.html"
     if index.exists():
         return FileResponse(index)

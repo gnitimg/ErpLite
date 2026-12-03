@@ -4,6 +4,24 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 
+class RegisterPayload(BaseModel):
+    username: str = Field(min_length=3, max_length=60)
+    password: str = Field(min_length=8, max_length=72)
+    display_name: str = Field(default="", max_length=120)
+    captcha_token: str = Field(default="", max_length=512)
+    captcha_answer: str = Field(default="", max_length=16)
+    # 蜜罐字段：真人不会填写，机器人自动填表会命中。
+    website: str = Field(default="", max_length=255)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str):
+        value = value.strip()
+        if not value:
+            raise ValueError("用户名不能为空")
+        return value
+
+
 class LoginPayload(BaseModel):
     username: str
     password: str

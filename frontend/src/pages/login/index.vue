@@ -27,8 +27,8 @@ const loading = ref(false)
 
 /** 登录表单数据 */
 const loginFormData: LoginRequestData = reactive({
-  username: "admin",
-  password: "12345678"
+  username: "",
+  password: ""
 })
 
 /** 登录表单校验规则 */
@@ -99,6 +99,9 @@ function handleLogin() {
           <el-button :loading="loading" type="primary" size="large" @click.prevent="handleLogin">
             登 录
           </el-button>
+          <div class="switch-link">
+            没有账号？<router-link to="/register">去注册</router-link>
+          </div>
         </el-form>
       </div>
     </div>
@@ -153,6 +156,12 @@ function handleLogin() {
       .el-button {
         width: 100%;
         margin-top: 10px;
+      }
+      .switch-link {
+        margin-top: 14px;
+        text-align: center;
+        font-size: 13px;
+        color: var(--el-text-color-secondary);
       }
     }
   }

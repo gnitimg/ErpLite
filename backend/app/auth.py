@@ -31,9 +31,25 @@ ROLE_RANK = {"VIEWER": 0, "OPERATOR": 1, "ADMIN": 2}
 PUBLIC_API_PATHS = {
     "/api/v1/auth/login",
     "/api/v1/auth/change-password",
+    "/api/v1/auth/status",
+    "/api/v1/auth/captcha",
+    "/api/v1/auth/register",
     "/api/health",
     "/api/events",
 }
+
+# 登录/注册限流：同一 IP 在窗口内失败次数达到上限后暂时拒绝（防机器人暴力尝试）。
+AUTH_RATE_LIMIT_WINDOW_SECONDS = 600
+AUTH_RATE_LIMIT_MAX_FAILURES = 10
+
+# 明显扫描器/攻击工具的 User-Agent 片段（小写匹配），命中直接拒绝认证类请求。
+BOT_UA_MARKERS = (
+    "sqlmap", "nikto", "nmap", "masscan", "zgrab", "nuclei", "dirbuster",
+    "gobuster", "hydra", "medusa", "wpscan", "python-requests", "go-http-client",
+    "curl/", "wget/", "libwww", "scrapy", "headlesschrome",
+)
+
+CAPTCHA_TTL_SECONDS = 300
 
 # 仅 ADMIN 可访问（任意方法）：用户管理、备份全生命周期。
 ADMIN_ONLY_PREFIXES = ("/api/users", "/api/backups")
@@ -277,3 +293,75 @@ def role_allows(role: str | None, required: str | None) -> bool:
 def load_user(db: Session, user_id: int) -> User | None:
     user = db.scalar(select(User).where(User.id == user_id))
     return user if user and user.active else None
+
+
+def looks_like_bot(request: Request) -> bool:
+    """认证类端点的机器人粗筛：空 UA 或已知扫描工具 UA 直接拒绝。"""
+    ua = (request.headers.get("user-agent") or "").strip().lower()
+    if not ua:
+        return True
+    return any(marker in ua for marker in BOT_UA_MARKERS)
+
+
+def create_captcha() -> dict:
+    """无状态算术验证码：答案只以带随机盐的哈希形式进入签名令牌。"""
+    a = secrets.randbelow(8) + 2
+    b = secrets.randbelow(8) + 2
+    multiply = secrets.randbelow(2) == 1
+    answer = a * b if multiply else a + b
+    question = f"{a} {'×' if multiply else '+'} {b} = ?"
+    nonce = secrets.token_hex(8)
+    payload = {
+        "nonce": nonce,
+        "exp": int(time.time()) + CAPTCHA_TTL_SECONDS,
+        "ans": hashlib.sha256(f"{nonce}:{answer}".encode("utf-8")).hexdigest(),
+    }
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(_get_secret(), f"captcha.{body}".encode("utf-8"), hashlib.sha256).digest()
+    return {"captcha_token": f"{body}.{_b64url_encode(sig)}", "question": question}
+
+
+def verify_captcha(token: str, answer: str) -> bool:
+    try:
+        body, sig = (token or "").split(".", 1)
+        expected = hmac.new(_get_secret(), f"captcha.{body}".encode("utf-8"), hashlib.sha256).digest()
+        if not hmac.compare_digest(_b64url_decode(sig), expected):
+            return False
+        payload = json.loads(_b64url_decode(body))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return False
+        digest = hashlib.sha256(f"{payload.get('nonce')}:{str(answer).strip()}".encode("utf-8")).hexdigest()
+        return hmac.compare_digest(digest, str(payload.get("ans") or ""))
+    except Exception:
+        return False
+
+
+def auth_rate_limited(db: Session, ip_address: str, action: str) -> bool:
+    from datetime import datetime, timedelta
+
+    from sqlalchemy import func
+
+    from .models import AuthAttempt
+
+    since = datetime.now() - timedelta(seconds=AUTH_RATE_LIMIT_WINDOW_SECONDS)
+    total = db.scalar(
+        select(func.count()).select_from(AuthAttempt).where(
+            AuthAttempt.ip_address == (ip_address or "")[:64],
+            AuthAttempt.action == action,
+            AuthAttempt.success.is_(False),
+            AuthAttempt.created_at >= since,
+        )
+    ) or 0
+    return int(total) >= AUTH_RATE_LIMIT_MAX_FAILURES
+
+
+def record_auth_attempt(db: Session, ip_address: str, action: str, username: str, success: bool) -> None:
+    from .models import AuthAttempt
+
+    db.add(AuthAttempt(
+        ip_address=(ip_address or "")[:64],
+        action=action[:20],
+        username=(username or "")[:60],
+        success=success,
+    ))
+    db.commit()

@@ -14,12 +14,33 @@ const { setTitle } = useTitle()
 
 const LOGIN_PATH = "/login"
 
+const REGISTER_PATH = "/register"
+
+let authInitialized: boolean | null = null
+
+async function checkInitialized(): Promise<boolean> {
+  if (authInitialized !== null) return authInitialized
+  try {
+    const response = await fetch("/api/v1/auth/status")
+    const payload = await response.json()
+    authInitialized = Boolean(payload?.data?.initialized)
+  } catch {
+    authInitialized = true
+  }
+  return authInitialized
+}
+
 export function registerNavigationGuard(router: Router) {
   // 全局前置守卫
   router.beforeEach(async (to, _from) => {
     NProgress.start()
     const userStore = useUserStore()
     const permissionStore = usePermissionStore()
+    // 用户表为空（系统未初始化）时，先展示注册页面，第一个注册用户成为管理员
+    if (!getToken() && to.path !== REGISTER_PATH) {
+      const initialized = await checkInitialized()
+      if (!initialized) return REGISTER_PATH
+    }
     // 如果没有登录
     if (!getToken()) {
       // 如果在免登录的白名单中，则直接进入
@@ -28,7 +49,7 @@ export function registerNavigationGuard(router: Router) {
       return `${LOGIN_PATH}?redirect=${encodeURIComponent(to.fullPath)}`
     }
     // 如果已经登录，并准备进入 Login 页面，则重定向到主页
-    if (to.path === LOGIN_PATH) return "/"
+    if (to.path === LOGIN_PATH || to.path === REGISTER_PATH) return "/"
     // 如果用户已经获得其权限信息
     if (userStore.isGotUserInfo) {
       // 强制改密期间禁止离开主页（允许返回登录页登出）

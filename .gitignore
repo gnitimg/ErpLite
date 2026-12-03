@@ -22,3 +22,5 @@ mysql-data/
 .pytest_tmp/
 .audit_tmp/
 Thumbs.db
+public/
+.vercel/

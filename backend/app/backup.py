@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from io import BytesIO
 import json
+import os
 from pathlib import Path
 from typing import Any
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
@@ -36,12 +38,18 @@ from .models import (
     SalesOrderItem,
     StockReservation,
     StockTransaction,
+    BackupArchive,
     StockTransactionItem,
     User,
 )
 
 
 BACKUP_DIRECTORY = PROJECT_ROOT / "backups"
+
+
+def backup_storage_mode() -> str:
+    """备份存储：默认本地文件；Serverless 部署设 ERP_BACKUP_STORAGE=db 存数据库。"""
+    return "db" if os.getenv("ERP_BACKUP_STORAGE", "").strip().lower() == "db" else "file"
 BACKUP_SCHEMA_VERSION = 23
 BACKUP_TABLES = (
     InventoryItem.__table__,
@@ -148,8 +156,12 @@ def _decode_row(table, row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _load_archive(path: Path) -> dict[str, Any]:
+    return _load_archive_bytes(path.read_bytes())
+
+
+def _load_archive_bytes(data: bytes) -> dict[str, Any]:
     try:
-        with ZipFile(path, "r") as archive:
+        with ZipFile(BytesIO(data), "r") as archive:
             payload = json.loads(archive.read("backup.json").decode("utf-8"))
     except (BadZipFile, KeyError, json.JSONDecodeError, UnicodeDecodeError) as error:
         raise BackupError("备份文件已损坏或格式不正确") from error
@@ -400,6 +412,32 @@ def _metadata(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _metadata_bytes(filename: str, size_bytes: int, payload: dict[str, Any]) -> dict[str, Any]:
+    table_counts = {name: len(rows) for name, rows in payload["tables"].items()}
+    return {
+        "filename": filename,
+        "created_at": payload["created_at"],
+        "backup_type": payload.get("backup_type", "MANUAL"),
+        "source_backup": payload.get("source_backup"),
+        "size_bytes": size_bytes,
+        "table_counts": table_counts,
+        "total_records": sum(table_counts.values()),
+    }
+
+
+def validate_backup_filename(filename: str) -> None:
+    if Path(filename).name != filename or not filename.startswith("erp-") or not filename.endswith(".zip"):
+        raise BackupError("备份文件名无效")
+
+
+def read_backup_bytes(db: Session, filename: str) -> bytes:
+    validate_backup_filename(filename)
+    row = db.scalar(select(BackupArchive).where(BackupArchive.filename == filename))
+    if row is None:
+        raise FileNotFoundError(filename)
+    return bytes(row.payload)
+
+
 def resolve_backup_file(filename: str) -> Path:
     if Path(filename).name != filename or not filename.startswith("erp-") or not filename.endswith(".zip"):
         raise BackupError("备份文件名无效")
@@ -411,7 +449,17 @@ def resolve_backup_file(filename: str) -> Path:
     return path
 
 
-def list_backup_archives() -> list[dict[str, Any]]:
+def list_backup_archives(db: Session | None = None) -> list[dict[str, Any]]:
+    if backup_storage_mode() == "db":
+        if db is None:
+            return []
+        backups: list[dict[str, Any]] = []
+        for row in db.scalars(select(BackupArchive).order_by(BackupArchive.created_at.desc(), BackupArchive.id.desc())).all():
+            try:
+                backups.append(_metadata_bytes(row.filename, int(row.size_bytes or 0), _load_archive_bytes(bytes(row.payload))))
+            except BackupError:
+                continue
+        return backups
     if not BACKUP_DIRECTORY.exists():
         return []
     backups: list[dict[str, Any]] = []
@@ -444,12 +492,25 @@ def create_backup_archive(
     }
     prefix = "erp-pre-restore" if backup_type == "PRE_RESTORE" else "erp-backup"
     filename = f"{prefix}-{created_at.strftime('%Y%m%d-%H%M%S-%f')}.zip"
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
+        archive.writestr("backup.json", json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    data = buffer.getvalue()
+    if backup_storage_mode() == "db":
+        db.add(BackupArchive(
+            filename=filename,
+            backup_type=backup_type,
+            source_backup=source_backup,
+            size_bytes=len(data),
+            payload=data,
+        ))
+        db.commit()
+        return _metadata_bytes(filename, len(data), payload)
     BACKUP_DIRECTORY.mkdir(parents=True, exist_ok=True)
     target = BACKUP_DIRECTORY / filename
     temporary = target.with_suffix(".zip.tmp")
     try:
-        with ZipFile(temporary, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
-            archive.writestr("backup.json", json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        temporary.write_bytes(data)
         temporary.replace(target)
     finally:
         if temporary.exists():
@@ -506,8 +567,13 @@ def _validate_rebuilt_state(db: Session) -> None:
         raise BackupError("生产计划包含无效的物料预留")
 
 
-def restore_backup_archive(db: Session, path: Path) -> dict[str, Any]:
-    payload = _load_archive(path)
+def restore_backup_archive(db: Session, path: Path | str) -> dict[str, Any]:
+    if backup_storage_mode() == "db":
+        filename = Path(path).name if isinstance(path, Path) else str(path)
+        payload = _load_archive_bytes(read_backup_bytes(db, filename))
+        path = Path(filename)
+    else:
+        payload = _load_archive(path)
     decoded_tables: dict[str, list[dict[str, Any]]] = {}
     table_by_name = {table.name: table for table in BACKUP_TABLES}
     for table_name, rows in payload["tables"].items():
@@ -546,7 +612,11 @@ def restore_backup_archive(db: Session, path: Path) -> dict[str, Any]:
             safety_backup=safety_backup,
         ) from error
 
-    restored = _metadata(path, payload)
+    if backup_storage_mode() == "db":
+        row = db.scalar(select(BackupArchive).where(BackupArchive.filename == path.name))
+        restored = _metadata_bytes(path.name, int(row.size_bytes or 0) if row else 0, payload)
+    else:
+        restored = _metadata(path, payload)
     return {
         "ok": True,
         "restored_backup": restored,

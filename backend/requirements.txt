@@ -6,3 +6,4 @@ PyMySQL==1.1.1
 cryptography==50.0.0
 python-dotenv==1.1.1
 alembic==1.16.5
+certifi==2025.10.5

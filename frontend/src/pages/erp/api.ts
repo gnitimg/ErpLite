@@ -85,8 +85,41 @@ export interface DataChangeEvent {
 
 const liveRefreshSubscribers = new Set<(event: DataChangeEvent) => void>()
 let sharedEventSource: EventSource | undefined
+let pollTimer: ReturnType<typeof setInterval> | undefined
+let lastVersion = -1
+
+const realtimeMode = (import.meta.env.VITE_REALTIME_MODE as string | undefined) || "sse"
+
+function startPolling() {
+  if (pollTimer || !liveRefreshSubscribers.size) return
+  const tick = async () => {
+    try {
+      const data = await api<{ version: number }>("/api/version")
+      if (lastVersion >= 0 && data.version !== lastVersion) {
+        const event: DataChangeEvent = { id: data.version, source: "", occurred_at: new Date().toISOString() }
+        liveRefreshSubscribers.forEach(subscriber => subscriber(event))
+      }
+      lastVersion = data.version
+    } catch {
+      // 轮询失败静默重试，不打断页面
+    }
+  }
+  void tick()
+  pollTimer = setInterval(tick, 15000)
+}
+
+function stopPollingIfIdle() {
+  if (liveRefreshSubscribers.size) return
+  if (pollTimer) clearInterval(pollTimer)
+  pollTimer = undefined
+  lastVersion = -1
+}
 
 function startEventSource() {
+  if (realtimeMode === "poll") {
+    startPolling()
+    return
+  }
   if (sharedEventSource || !liveRefreshSubscribers.size) return
   sharedEventSource = new EventSource("/api/events")
   sharedEventSource.addEventListener("data-change", (message) => {
@@ -97,6 +130,10 @@ function startEventSource() {
 }
 
 function stopEventSourceIfIdle() {
+  if (realtimeMode === "poll") {
+    stopPollingIfIdle()
+    return
+  }
   if (liveRefreshSubscribers.size) return
   sharedEventSource?.close()
   sharedEventSource = undefined

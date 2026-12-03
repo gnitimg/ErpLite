@@ -1,0 +1,25 @@
+[project]
+name = "erplite"
+version = "1.0.0"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi==0.116.1",
+  "uvicorn[standard]==0.35.0",
+  "SQLAlchemy==2.0.43",
+  "pydantic==2.11.7",
+  "PyMySQL==1.1.1",
+  "cryptography==50.0.0",
+  "python-dotenv==1.1.1",
+  "alembic==1.16.5",
+  "certifi==2025.10.5",
+]
+
+[tool.vercel]
+entrypoint = "backend.app.main:app"
+
+[tool.vercel.scripts]
+build = "bash scripts/vercel-build.sh"
+
+[tool.vercel.fastapi.static]
+cdn = true
+exclude = true
