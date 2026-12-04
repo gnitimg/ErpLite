@@ -1,53 +1,153 @@
-"""实时数据变更通知、数据纪元（data epoch）与全局回退写入闸门。
-
-设计要点：
-- /api/events 是公开的 SSE 信号通道，只广播“有变化”，不携带业务数据；
-  已登录前端收到信号后再带 Bearer 令牌调用 /api/notifications 拉取
-  “谁 添加了/修改了/删除了/回退了 什么”，避免未认证泄露业务信息。
-- 数据纪元存放在不进入备份的 system_state 表，管理员每次全局回退都会 +1。
-  前端写请求携带 X-ERP-Data-Epoch，若与服务端不一致则拒绝（409），
-  防止用户基于回退前的页面数据继续登记，把库存等数量扣成 0 甚至负数。
-- WriteGate 在单进程内把“全局回退”与普通写请求互斥：回退等待在途写入
-  提交完成后才开始，回退期间新的写请求排队，回退结束后再按新纪元校验。
-"""
+"""实时数据变更通知、数据纪元（data epoch）、全局回退写入闸门与线性化读缓存。"""
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from contextlib import asynccontextmanager
+import copy
+import os
 import re
-from typing import Any, AsyncIterator
+import threading
+import time
+from typing import Any, AsyncIterator, Callable
+import weakref
 
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from .database import Base
 from .models import OperationLog, SystemState, User
 
 DATA_EPOCH_KEY = "data_epoch"
 DATA_EPOCH_HEADER = "X-ERP-Data-Epoch"
 DATA_EPOCH_CONFLICT_CODE = "DATA_EPOCH_CHANGED"
-DATA_EPOCH_CONFLICT_MESSAGE = (
-    "管理员刚刚执行了全局数据回退，您页面上的数据已过期，本次登记未保存。"
-    "请核对刷新后的最新数据再重新登记。"
-)
-
+DATA_EPOCH_CONFLICT_MESSAGE = "管理员刚刚执行了全局数据回退，您页面上的数据已过期，本次登记未保存。请核对刷新后的最新数据再重新登记。"
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-
-# 不属于业务数据变更、不进入通知栏的操作。
-NOTIFY_EXCLUDED_ACTIONS = {
-    "登录",
-    "修改密码",
-    "保存导航偏好",
-    "保存草稿",
-    "编辑草稿",
-    "删除草稿",
-    "创建数据备份",
-}
-
+NOTIFY_EXCLUDED_ACTIONS = {"登录", "修改密码", "保存导航偏好", "保存草稿", "编辑草稿", "删除草稿", "创建数据备份"}
 _DRAFT_ITEM_PATH = re.compile(r"^/api/drafts/\d+$")
 
+_cache_lock = threading.Lock()
+_read_cache: weakref.WeakKeyDictionary[Any, OrderedDict[tuple[Any, ...], tuple[float, Any]]] = weakref.WeakKeyDictionary()
+_cache_gen: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+_global_gen = 0
+_dirty_sessions: weakref.WeakSet[Session] = weakref.WeakSet()
+_MAX_CACHE_PER_BIND = 128
+_READ_CACHE_TTL_DEFAULT = 3.0
 
-# ─────────────── 数据纪元 ───────────────
+
+def read_cache_enabled() -> bool:
+    raw = os.getenv("ERP_READ_CACHE", "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    return os.getenv("VERCEL") != "1"
+
+
+def _read_cache_ttl() -> float:
+    try:
+        return max(float(os.getenv("ERP_READ_CACHE_TTL", _READ_CACHE_TTL_DEFAULT)), 0.0)
+    except ValueError:
+        return _READ_CACHE_TTL_DEFAULT
+
+
+def _session_bind(db: Session | None) -> Any | None:
+    if db is None:
+        return None
+    try:
+        return db.get_bind()
+    except Exception:
+        return getattr(db, "bind", None)
+
+
+def invalidate_read_cache(db: Session | None = None) -> None:
+    global _global_gen
+    bind = _session_bind(db)
+    with _cache_lock:
+        if bind is not None:
+            _cache_gen[bind] = _cache_gen.get(bind, 0) + 1
+            _read_cache.pop(bind, None)
+            return
+        _global_gen += 1
+        _read_cache.clear()
+
+
+def invalidate_epoch_cache(db: Session | None = None) -> None:
+    invalidate_read_cache(db)
+
+
+@event.listens_for(Base.metadata, "after_drop")
+def _clear_caches_on_drop(*_args, **_kwargs) -> None:
+    invalidate_read_cache()
+
+
+@event.listens_for(Session, "after_flush")
+def _on_session_flush(session: Session, _ctx) -> None:
+    if session.new or session.dirty or session.deleted:
+        _dirty_sessions.add(session)
+        invalidate_read_cache(session)
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _on_orm_execute(execute_state) -> None:
+    if execute_state.is_insert or execute_state.is_update or execute_state.is_delete:
+        _dirty_sessions.add(execute_state.session)
+        invalidate_read_cache(execute_state.session)
+
+
+@event.listens_for(Session, "after_commit")
+@event.listens_for(Session, "after_rollback")
+def _on_session_end(session: Session) -> None:
+    _dirty_sessions.discard(session)
+    invalidate_read_cache(session)
+
+
+def cached_read(db: Session, key: tuple[Any, ...], loader: Callable[[], Any]) -> Any:
+    ttl = _read_cache_ttl()
+    if (
+        not read_cache_enabled()
+        or ttl <= 0
+        or write_gate.restoring
+        or not hasattr(db, "get")
+        or db in _dirty_sessions
+        or getattr(db, "new", None)
+        or getattr(db, "dirty", None)
+        or getattr(db, "deleted", None)
+    ):
+        return loader()
+    bind = _session_bind(db)
+    if bind is None:
+        return loader()
+    epoch = safe_read_data_epoch(db)
+    full_key = (epoch, *key)
+    with _cache_lock:
+        now = time.monotonic()
+        gen_before = (_global_gen, _cache_gen.get(bind, 0))
+        bucket = _read_cache.get(bind)
+        if bucket is not None and full_key in bucket:
+            exp, cached_val = bucket[full_key]
+            if exp > now:
+                bucket.move_to_end(full_key)
+                return copy.deepcopy(cached_val)
+            bucket.pop(full_key, None)
+    val = loader()
+    with _cache_lock:
+        if (
+            not write_gate.restoring
+            and db not in _dirty_sessions
+            and (_global_gen, _cache_gen.get(bind, 0)) == gen_before
+        ):
+            bucket = _read_cache.get(bind)
+            if bucket is None:
+                bucket = OrderedDict()
+                _read_cache[bind] = bucket
+            bucket[full_key] = (time.monotonic() + ttl, copy.deepcopy(val))
+            bucket.move_to_end(full_key)
+            while len(bucket) > _MAX_CACHE_PER_BIND:
+                bucket.popitem(last=False)
+    return val
+
 
 def read_data_epoch(db: Session) -> int:
     row = db.get(SystemState, DATA_EPOCH_KEY)
@@ -55,7 +155,6 @@ def read_data_epoch(db: Session) -> int:
 
 
 def safe_read_data_epoch(db: Session) -> int | None:
-    """读取失败（如旧库尚未迁移出 system_state 表或测试桩会话）时返回 None，不影响正常请求。"""
     if not hasattr(db, "get"):
         return None
     try:
@@ -69,15 +168,16 @@ def safe_read_data_epoch(db: Session) -> int | None:
 
 
 def bump_data_epoch(db: Session) -> int:
-    query = select(SystemState).where(SystemState.key == DATA_EPOCH_KEY)
+    q = select(SystemState).where(SystemState.key == DATA_EPOCH_KEY)
     if db.bind is not None and db.bind.dialect.name != "sqlite":
-        query = query.with_for_update()
-    row = db.scalar(query)
+        q = q.with_for_update()
+    row = db.scalar(q)
     if row is None:
         row = SystemState(key=DATA_EPOCH_KEY, int_value=0)
         db.add(row)
     row.int_value = int(row.int_value or 0) + 1
     db.flush()
+    invalidate_read_cache(db)
     return int(row.int_value)
 
 
@@ -85,30 +185,24 @@ def is_restore_request(path: str, method: str) -> bool:
     return method == "POST" and path.startswith("/api/backups/") and path.endswith("/restore")
 
 
-def requires_epoch_check(path: str, method: str) -> bool:
-    """哪些写请求必须与当前数据纪元一致。
-
-    登录/改密/导航偏好等自助接口与业务数据无关；草稿的保存、编辑、删除
-    不改变任何业务数据，允许在纪元变化后照常保存，避免用户已录入内容丢失；
-    草稿的提交与撤回会改变业务数据，仍需校验。
-    """
+def requires_write_gate(path: str, method: str) -> bool:
     if method not in WRITE_METHODS or not path.startswith("/api/"):
         return False
-    if path.startswith("/api/v1/"):
+    return path != "/api/v1/auth/login" and not is_restore_request(path, method)
+
+
+def requires_epoch_check(path: str, method: str) -> bool:
+    if method not in WRITE_METHODS or not path.startswith("/api/") or path.startswith("/api/v1/"):
         return False
     if path == "/api/drafts" and method == "POST":
         return False
     if _DRAFT_ITEM_PATH.match(path) and method in {"PUT", "DELETE"}:
         return False
-    if is_restore_request(path, method):
-        return False
-    return True
+    return not is_restore_request(path, method)
 
 
 def parse_client_epoch(raw: str | None) -> int | None:
-    if raw is None:
-        return None
-    raw = raw.strip()
+    raw = (raw or "").strip()
     if not raw:
         return None
     try:
@@ -117,15 +211,11 @@ def parse_client_epoch(raw: str | None) -> int | None:
         return None
 
 
-# ─────────────── 全局回退写入闸门 ───────────────
-
 class RestoreBusyError(RuntimeError):
     """在途写请求迟迟未完成，回退放弃执行。"""
 
 
 class WriteGate:
-    """单进程内的读写闸门：普通写请求共享进入，全局回退独占进入。"""
-
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._cond: asyncio.Condition | None = None
@@ -135,7 +225,6 @@ class WriteGate:
     def _condition(self) -> asyncio.Condition:
         loop = asyncio.get_running_loop()
         if self._cond is None or self._loop is not loop:
-            # 测试客户端可能每个请求使用独立事件循环；生产进程内始终是同一个循环。
             self._loop = loop
             self._cond = asyncio.Condition()
             self._active_writes = 0
@@ -186,10 +275,7 @@ class WriteGate:
 write_gate = WriteGate()
 
 
-# ─────────────── 通知栏数据 ───────────────
-
 def notification_kind(action: str) -> tuple[str, str, str]:
-    """返回 (category, verb, level)。"""
     action = action or ""
     if action == "恢复数据备份":
         return "ROLLBACK", "回退了", "danger"
@@ -207,7 +293,6 @@ def notification_kind(action: str) -> tuple[str, str, str]:
 def _clean_summary(log: OperationLog) -> str:
     summary = (log.business_summary or "").strip()
     action = log.action or ""
-    # 默认摘要“动作：/api/xxx”只有路径，没有业务含义，通知中不展示。
     if not summary or summary == f"{action}：{log.target}" and str(log.target).startswith("/api/"):
         target = str(log.target or "")
         return "" if target.startswith("/api/") else target
@@ -218,20 +303,11 @@ def notification_dict(log: OperationLog, display_names: dict[str, str]) -> dict[
     category, verb, level = notification_kind(log.action)
     actor = display_names.get(log.username) or log.username or "系统"
     summary = _clean_summary(log)
-    message = f"{actor} {verb}「{log.action}」"
-    if summary:
-        message = f"{message}：{summary}"
+    message = f"{actor} {verb}「{log.action}」" + (f"：{summary}" if summary else "")
     return {
-        "id": log.id,
-        "username": log.username,
-        "actor": actor,
-        "action": log.action,
-        "category": category,
-        "verb": verb,
-        "level": level,
-        "summary": summary,
-        "message": message[:600],
-        "created_at": log.created_at.isoformat() if log.created_at else None,
+        "id": log.id, "username": log.username, "actor": actor, "action": log.action,
+        "category": category, "verb": verb, "level": level, "summary": summary,
+        "message": message[:600], "created_at": log.created_at.isoformat() if log.created_at else None,
     }
 
 
@@ -245,39 +321,20 @@ def _notification_query():
 
 def list_notifications(db: Session, *, after_id: int = 0, limit: int = 30) -> dict[str, Any]:
     limit = max(1, min(int(limit), 100))
-    query = _notification_query()
+    q = _notification_query()
     if after_id > 0:
-        rows = list(db.scalars(query.where(OperationLog.id > after_id).order_by(OperationLog.id.asc()).limit(limit)).all())
+        rows = list(db.scalars(q.where(OperationLog.id > after_id).order_by(OperationLog.id.asc()).limit(limit)).all())
         rows.reverse()
     else:
-        rows = list(db.scalars(query.order_by(OperationLog.id.desc()).limit(limit)).all())
-    usernames = {row.username for row in rows if row.username}
-    display_names: dict[str, str] = {}
-    if usernames:
-        for username, display_name in db.execute(
-            select(User.username, User.display_name).where(User.username.in_(usernames))
-        ).all():
-            display_names[username] = display_name or username
+        rows = list(db.scalars(q.order_by(OperationLog.id.desc()).limit(limit)).all())
+    usernames = {r.username for r in rows if r.username}
+    names = {u: d or u for u, d in db.execute(select(User.username, User.display_name).where(User.username.in_(usernames))).all()} if usernames else {}
     latest_id = int(db.scalar(select(func.max(OperationLog.id))) or 0)
-    return {
-        "epoch": safe_read_data_epoch(db) or 0,
-        "latest_id": latest_id,
-        "items": [notification_dict(row, display_names) for row in rows],
-    }
+    return {"epoch": safe_read_data_epoch(db) or 0, "latest_id": latest_id, "items": [notification_dict(r, names) for r in rows]}
 
 
 def rolled_back_operations(db: Session, after_log_id: int, limit: int = 50) -> tuple[int, list[dict[str, Any]]]:
-    """回退前统计：备份之后成功提交、将被本次回退撤销的业务操作。"""
-    query = _notification_query().where(OperationLog.id > after_log_id)
-    total = int(db.scalar(select(func.count()).select_from(query.subquery())) or 0)
-    rows = db.scalars(query.order_by(OperationLog.id.asc()).limit(limit)).all()
-    return total, [
-        {
-            "id": row.id,
-            "username": row.username,
-            "action": row.action,
-            "summary": _clean_summary(row),
-            "created_at": row.created_at.isoformat() if row.created_at else None,
-        }
-        for row in rows
-    ]
+    q = _notification_query().where(OperationLog.id > after_log_id)
+    total = int(db.scalar(select(func.count()).select_from(q.subquery())) or 0)
+    rows = db.scalars(q.order_by(OperationLog.id.asc()).limit(limit)).all()
+    return total, [{"id": r.id, "username": r.username, "action": r.action, "summary": _clean_summary(r), "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]

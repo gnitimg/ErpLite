@@ -1,46 +1,23 @@
-"""Lite V1 representative planner performance guard."""
-
+from conftest import fast_sqlite_engine
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import perf_counter
 import sys
-
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
-
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-
 from app.database import Base
-from app.models import (
-    InventoryItem,
-    ProductBomItem,
-    ProductionSetting,
-    SalesOrder,
-    SalesOrderItem,
-)
+from app.models import (InventoryItem, ProductBomItem, ProductionSetting, SalesOrder, SalesOrderItem,)
 from app.planning import recalculate_production_plan
-
-
 NOW = datetime(2026, 8, 20, 8, 0)
 
-
 def test_lite_representative_planner_reports_runtime():
-    """Report runtime for 120 products + 500 orders, including 20 active orders."""
-    engine = create_engine("sqlite+pysqlite:///:memory:")
-    Base.metadata.create_all(engine)
+    engine = fast_sqlite_engine()
     with Session(engine) as db:
         db.add(ProductionSetting(id=1, line_count=16))
-        material = InventoryItem(
-            sku="LITE-MATERIAL",
-            name="Lite shared material",
-            kind="PART",
-            stock_qty=1_000_000,
-            cost_price=1,
-        )
+        material = InventoryItem(sku="LITE-MATERIAL", name="Lite shared material", kind="PART", stock_qty=1_000_000, cost_price=1,)
         db.add(material)
         db.flush()
-
         products = []
         for index in range(120):
             product = InventoryItem(
@@ -55,7 +32,6 @@ def test_lite_representative_planner_reports_runtime():
             db.flush()
             db.add(ProductBomItem(product_id=product.id, part_id=material.id, quantity=1))
             products.append(product)
-
         for index in range(500):
             active = index < 20
             product = products[index % len(products)]
@@ -67,22 +43,13 @@ def test_lite_representative_planner_reports_runtime():
                 order_date=NOW.date(),
                 required_date=NOW.date() + timedelta(days=5 + index % 5),
                 total_amount=quantity,
-                items=[SalesOrderItem(
-                    product_id=product.id,
-                    quantity=quantity,
-                    shipped_quantity=0 if active else quantity,
-                    reference_price=1,
-                    unit_price=1,
-                    line_total=quantity,
-                )],
+                items=[SalesOrderItem(product_id=product.id, quantity=quantity, shipped_quantity=0 if active else quantity, reference_price=1, unit_price=1, line_total=quantity,)],
             )
             db.add(order)
         db.commit()
-
         started = perf_counter()
         result = recalculate_production_plan(db, NOW)
         elapsed = perf_counter() - started
-
         print(f"LITE_PLANNER_SECONDS={elapsed:.3f}")
         assert result["active_order_count"] == 20
         assert result["created_run_count"] > 0

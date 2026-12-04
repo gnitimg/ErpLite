@@ -7,53 +7,32 @@ import { useSettingsStore } from "@/pinia/stores/settings"
 const settingsStore = useSettingsStore()
 const { themeList, activeThemeName, initTheme, setTheme } = useTheme()
 initTheme()
-
 const themeMeta: Record<ThemeName, { label: string; sidebar: string; surface: string; primary: string }> = {
   normal: { label: "清爽浅色", sidebar: "#0b2135", surface: "#f4f6f8", primary: "#409eff" },
   dark: { label: "深色护眼", sidebar: "#141414", surface: "#202124", primary: "#409eff" },
   "dark-blue": { label: "深蓝专业", sidebar: "#071a2d", surface: "#0e2439", primary: "#2f8cff" },
 }
-
 const switches = [
-  { key: "showTagsView", label: "显示页面标签" },
-  { key: "showLogo", label: "显示系统标识" },
-  { key: "fixedHeader", label: "固定顶部栏" },
-  { key: "showFooter", label: "显示页脚" },
-  { key: "showNotify", label: "显示消息入口" },
-  { key: "showScreenfull", label: "显示全屏入口" },
-  { key: "showSearchMenu", label: "显示菜单搜索" },
+  { key: "showTagsView", label: "显示页面标签" }, { key: "showLogo", label: "显示系统标识" }, { key: "fixedHeader", label: "固定顶部栏" },
+  { key: "showFooter", label: "显示页脚" }, { key: "showNotify", label: "显示消息入口" }, { key: "showScreenfull", label: "显示全屏入口" }, { key: "showSearchMenu", label: "显示菜单搜索" }
 ] as const
-
-function chooseTheme(event: MouseEvent, name: ThemeName) {
-  setTheme(event, name)
-}
-
-function resetTheme() {
-  removeLayoutsConfig()
-  setActiveThemeName("normal")
-  location.reload()
-}
+const resetTheme = () => { removeLayoutsConfig(); setActiveThemeName("normal"); location.reload() }
 </script>
 
 <template>
   <div class="erp-page theme-page">
-    <div class="theme-heading">
-      <div><h2>主题设置</h2></div>
-      <el-button @click="$router.back()"><el-icon><ArrowLeft /></el-icon>返回</el-button>
-    </div>
-
+    <div class="theme-heading"><div><h2>主题设置</h2></div><el-button @click="$router.back()"><el-icon><ArrowLeft /></el-icon>返回</el-button></div>
     <div class="theme-layout">
       <div class="theme-settings">
         <section class="content-card theme-section">
           <div class="card-head"><h3>外观主题</h3></div>
           <div class="theme-options">
-            <button v-for="theme in themeList" :key="theme.name" class="theme-option" :class="{ active: activeThemeName === theme.name }" @click="chooseTheme($event, theme.name)">
-              <span class="theme-swatch" :style="{ background: themeMeta[theme.name].surface }"><i :style="{ background: themeMeta[theme.name].sidebar }" /><b :style="{ background: themeMeta[theme.name].primary }" /></span>
-              <strong>{{ themeMeta[theme.name].label }}</strong><small>{{ theme.title }}</small>
+            <button v-for="t in themeList" :key="t.name" class="theme-option" :class="{ active: activeThemeName === t.name }" @click="setTheme($event, t.name)">
+              <span class="theme-swatch" :style="{ background: themeMeta[t.name].surface }"><i :style="{ background: themeMeta[t.name].sidebar }" /><b :style="{ background: themeMeta[t.name].primary }" /></span>
+              <strong>{{ themeMeta[t.name].label }}</strong><small>{{ t.title }}</small>
             </button>
           </div>
         </section>
-
         <section class="content-card theme-section">
           <div class="card-head"><h3>导航布局</h3></div>
           <el-radio-group v-model="settingsStore.layoutMode" class="layout-choices">
@@ -62,14 +41,12 @@ function resetTheme() {
             <el-radio-button :value="LayoutModeEnum.LeftTop">混合导航</el-radio-button>
           </el-radio-group>
         </section>
-
         <section class="content-card theme-section">
           <div class="card-head"><h3>界面元素</h3></div>
           <div class="theme-switches"><label v-for="item in switches" :key="item.key"><span>{{ item.label }}</span><el-switch v-model="settingsStore[item.key]" /></label></div>
           <el-button class="reset-theme" plain type="danger" @click="resetTheme"><el-icon><RefreshLeft /></el-icon>恢复默认设置</el-button>
         </section>
       </div>
-
       <aside class="content-card theme-preview-card">
         <div class="card-head"><h3>实时预览</h3></div>
         <div class="theme-preview" :class="`layout-${settingsStore.layoutMode}`" :style="{ '--preview-sidebar': themeMeta[activeThemeName].sidebar, '--preview-surface': themeMeta[activeThemeName].surface, '--preview-primary': themeMeta[activeThemeName].primary }">
@@ -82,7 +59,7 @@ function resetTheme() {
 </template>
 
 <style lang="scss" scoped>
-.theme-heading { display:flex; align-items:flex-start; justify-content:space-between; margin-bottom:18px; h2{margin:0;font-size:22px} p{margin:7px 0 0;color:var(--el-text-color-secondary);font-size:13px} }
+.theme-heading { display:flex; align-items:flex-start; justify-content:space-between; margin-bottom:18px; h2{margin:0;font-size:22px} }
 .theme-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(360px,.78fr); gap:18px; align-items:start; }
 .theme-settings { display:grid; gap:18px; }
 .theme-section { padding-bottom:20px; }
@@ -101,6 +78,5 @@ function resetTheme() {
 .preview-table { margin-top:12px;padding:12px;background:rgb(255 255 255 / 76%);border-radius:6px;b{display:block;width:38%;height:8px;background:rgb(127 127 127 / 22%);border-radius:4px}span{display:block;height:1px;margin-top:28px;background:rgb(127 127 127 / 18%)} }
 .layout-top .preview-body, .layout-left-top .preview-body { position:relative; padding-top:26px; &::before{content:"";position:absolute;inset:0 0 auto 0;height:26px;background:var(--preview-sidebar)} }
 .layout-top .preview-body nav { display:none; }
-.preview-note { margin:0 20px 20px;color:var(--el-text-color-secondary);font-size:12px;line-height:1.7; }
 @media(max-width:1000px){.theme-layout{grid-template-columns:1fr}.theme-preview-card{position:static}.theme-options{grid-template-columns:1fr}.theme-switches{grid-template-columns:1fr}}
 </style>

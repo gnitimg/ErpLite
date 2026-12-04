@@ -13,3 +13,11 @@ export function isExternal(path: string) {
   const reg = /^(https?:|mailto:|tel:)/
   return reg.test(path)
 }
+
+/** 轻量路径拼接（替代 path-browserify） */
+export function resolveRoutePath(basePath: string, routePath: string) {
+  if (!routePath) return basePath || "/"
+  if (routePath.startsWith("/")) return routePath.replace(/\/+/g, "/")
+  const base = basePath === "/" ? "" : basePath.replace(/\/+$/, "")
+  return `${base}/${routePath}`.replace(/\/+/g, "/") || "/"
+}

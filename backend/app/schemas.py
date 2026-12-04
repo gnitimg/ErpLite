@@ -5,20 +5,31 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
+def _req_strip(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("不能为空")
+    return v
+
+
+def _uniq(vals: list[int], msg: str) -> None:
+    if len(vals) != len(set(vals)):
+        raise ValueError(msg)
+
+
 class RegisterPayload(BaseModel):
     username: str = Field(min_length=3, max_length=60)
     password: str = Field(min_length=8, max_length=72)
     display_name: str = Field(default="", max_length=120)
-    # 蜜罐字段：真人不会填写，机器人自动填表会命中。
     website: str = Field(default="", max_length=255)
 
     @field_validator("username")
     @classmethod
-    def validate_username(cls, value: str):
-        value = value.strip()
-        if not value:
+    def validate_username(cls, v: str):
+        v = v.strip()
+        if not v:
             raise ValueError("用户名不能为空")
-        return value
+        return v
 
 
 class LoginPayload(BaseModel):
@@ -42,11 +53,8 @@ class PartPayload(BaseModel):
 
     @field_validator("sku", "name")
     @classmethod
-    def strip_required(cls, value: str):
-        value = value.strip()
-        if not value:
-            raise ValueError("不能为空")
-        return value
+    def strip_required(cls, v: str):
+        return _req_strip(v)
 
 
 class SamplePayload(BaseModel):
@@ -75,27 +83,22 @@ class ProductPayload(BaseModel):
 
     @field_validator("sku", "name")
     @classmethod
-    def strip_required(cls, value: str):
-        value = value.strip()
-        if not value:
-            raise ValueError("不能为空")
-        return value
+    def strip_required(cls, v: str):
+        return _req_strip(v)
 
     @field_validator("components")
     @classmethod
-    def unique_parts(cls, value: list[BomLinePayload]):
-        ids = [line.part_id for line in value]
-        if len(ids) != len(set(ids)):
-            raise ValueError("同一个零件不能重复添加")
-        return value
+    def unique_parts(cls, v: list[BomLinePayload]):
+        _uniq([l.part_id for l in v], "同一个零件不能重复添加")
+        return v
 
     @field_validator("external_process_name")
     @classmethod
-    def external_process_required(cls, value: str, info):
-        value = value.strip()
-        if info.data.get("requires_external_processing") and not value:
+    def external_process_required(cls, v: str, info):
+        v = v.strip()
+        if info.data.get("requires_external_processing") and not v:
             raise ValueError("启用外协加工时必须填写工序名称")
-        return value
+        return v
 
 
 class StockPayload(BaseModel):
@@ -125,11 +128,10 @@ class StockDocumentPayload(BaseModel):
 
     @field_validator("items")
     @classmethod
-    def unique_document_items(cls, value: list[StockDocumentLinePayload]):
-        ids = [line.item_id for line in value]
-        if len(ids) != len(set(ids)):
-            raise ValueError("同一张单据不能重复添加相同物料")
-        return value
+    def unique_document_items(cls, v: list[StockDocumentLinePayload]):
+        _uniq([l.item_id for l in v], "同一张单据不能重复添加相同物料")
+        return v
+
 
 class OrderStockPayload(BaseModel):
     notes: str = Field(default="", max_length=500)
@@ -152,27 +154,24 @@ class OrderPayload(BaseModel):
 
     @field_validator("customer_name")
     @classmethod
-    def strip_customer(cls, value: str):
-        value = value.strip()
-        if not value:
+    def strip_customer(cls, v: str):
+        v = v.strip()
+        if not v:
             raise ValueError("客户名称不能为空")
-        return value
+        return v
 
     @field_validator("items")
     @classmethod
-    def unique_products(cls, value: list[OrderLinePayload]):
-        ids = [line.product_id for line in value]
-        if len(ids) != len(set(ids)):
-            raise ValueError("同一个产品不能重复添加")
-        return value
+    def unique_products(cls, v: list[OrderLinePayload]):
+        _uniq([l.product_id for l in v], "同一个产品不能重复添加")
+        return v
 
     @field_validator("required_date")
     @classmethod
-    def required_not_before_order(cls, value: date | None, info):
-        order_date = info.data.get("order_date")
-        if value and order_date and value < order_date:
+    def required_not_before_order(cls, v: date | None, info):
+        if v and info.data.get("order_date") and v < info.data["order_date"]:
             raise ValueError("要求交期不能早于订单日期")
-        return value
+        return v
 
 
 class ProductionSettingsPayload(BaseModel):
@@ -180,28 +179,33 @@ class ProductionSettingsPayload(BaseModel):
     schedule_auto_snap: bool = True
     working_weekdays: str = Field(default="1,2,3,4,5", max_length=20)
 
+    @field_validator("working_weekdays")
+    @classmethod
+    def validate_working_weekdays(cls, value: str):
+        days: list[int] = []
+        for t in (value or "").split(","):
+            t = t.strip()
+            if not t:
+                continue
+            if not t.isdigit() or not (1 <= int(t) <= 7):
+                raise ValueError("工作日设置只能包含 1-7 的星期数字")
+            if int(t) not in days:
+                days.append(int(t))
+        if not days:
+            raise ValueError("至少需要设置一个工作日")
+        return ",".join(str(d) for d in sorted(days))
+
 
 class PrintSettingsPayload(BaseModel):
-    paper_preset: Literal[
-        "A4_LANDSCAPE",
-        "A4_PORTRAIT",
-        "A5_LANDSCAPE",
-        "A5_PORTRAIT",
-        "CONTINUOUS_HALF",
-        "CONTINUOUS_THIRD",
-        "CUSTOM",
-    ] = "A4_LANDSCAPE"
+    paper_preset: Literal["A4_LANDSCAPE", "A4_PORTRAIT", "A5_LANDSCAPE", "A5_PORTRAIT", "CONTINUOUS_HALF", "CONTINUOUS_THIRD", "CUSTOM"] = "A4_LANDSCAPE"
     width_mm: float = Field(default=297, ge=50, le=500)
     height_mm: float = Field(default=210, ge=50, le=500)
     header_mode: Literal["none", "name", "logo", "both"] = "none"
     company_name: str = Field(default="", max_length=100)
-    # Logo 以 data URL 形式存储（前端已限制原始图片体积）。
     logo: str = Field(default="", max_length=800_000)
 
 
-DocumentType = Literal[
-    "SO", "ST", "PR", "EP", "RT", "AR", "PAY", "CR"
-]
+DocumentType = Literal["SO", "ST", "PR", "EP", "RT", "AR", "PAY", "CR"]
 
 
 class DocumentNumberRulePayload(BaseModel):
@@ -212,8 +216,8 @@ class DocumentNumberRulePayload(BaseModel):
 
     @field_validator("prefix")
     @classmethod
-    def normalize_prefix(cls, value: str):
-        return value.strip().upper()
+    def normalize_prefix(cls, v: str):
+        return v.strip().upper()
 
 
 class DocumentNumberSettingsPayload(BaseModel):
@@ -221,11 +225,11 @@ class DocumentNumberSettingsPayload(BaseModel):
 
     @field_validator("rules")
     @classmethod
-    def unique_document_types(cls, value: list[DocumentNumberRulePayload]):
-        document_types = [rule.document_type for rule in value]
-        if len(set(document_types)) != len(document_types):
+    def unique_document_types(cls, v: list[DocumentNumberRulePayload]):
+        dts = [r.document_type for r in v]
+        if len(set(dts)) != len(dts):
             raise ValueError("单号类型不能重复")
-        return value
+        return v
 
 
 class ProductionRunStatusPayload(BaseModel):
@@ -267,11 +271,9 @@ class OrderShipmentPayload(BaseModel):
 
     @field_validator("items")
     @classmethod
-    def unique_order_items(cls, value: list[OrderShipmentLinePayload]):
-        ids = [line.order_item_id for line in value]
-        if len(ids) != len(set(ids)):
-            raise ValueError("同一订单产品不能重复出库")
-        return value
+    def unique_order_items(cls, v: list[OrderShipmentLinePayload]):
+        _uniq([l.order_item_id for l in v], "同一订单产品不能重复出库")
+        return v
 
 
 class OrderReturnLinePayload(BaseModel):
@@ -288,11 +290,9 @@ class OrderReturnPayload(BaseModel):
 
     @field_validator("items")
     @classmethod
-    def unique_return_items(cls, value: list[OrderReturnLinePayload]):
-        ids = [line.order_item_id for line in value]
-        if len(ids) != len(set(ids)):
-            raise ValueError("同一次退货不能重复选择同一订单产品")
-        return value
+    def unique_return_items(cls, v: list[OrderReturnLinePayload]):
+        _uniq([l.order_item_id for l in v], "同一次退货不能重复选择同一订单产品")
+        return v
 
 
 class ExternalProcessingSendPayload(BaseModel):
@@ -359,21 +359,20 @@ class PaymentPayload(BaseModel):
 
     @field_validator("customer_name")
     @classmethod
-    def strip_customer_name(cls, value: str):
-        value = value.strip()
-        if not value:
+    def strip_customer_name(cls, v: str):
+        v = v.strip()
+        if not v:
             raise ValueError("客户名称不能为空")
-        return value
+        return v
 
 
 MAX_DRAFT_PAYLOAD_BYTES = 65536
 
 
-def _validate_draft_payload_size(value: dict[str, Any]) -> dict[str, Any]:
-    encoded = json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
-    if len(encoded) > MAX_DRAFT_PAYLOAD_BYTES:
+def _validate_draft_payload_size(v: dict[str, Any]) -> dict[str, Any]:
+    if len(json.dumps(v, ensure_ascii=False, default=str).encode("utf-8")) > MAX_DRAFT_PAYLOAD_BYTES:
         raise ValueError("草稿数据体积超过 64KB 限制")
-    return value
+    return v
 
 
 class EntryDraftPayload(BaseModel):
@@ -383,8 +382,8 @@ class EntryDraftPayload(BaseModel):
 
     @field_validator("payload")
     @classmethod
-    def check_payload_size(cls, value: dict[str, Any]):
-        return _validate_draft_payload_size(value)
+    def check_payload_size(cls, v: dict[str, Any]):
+        return _validate_draft_payload_size(v)
 
 
 class EntryDraftUpdatePayload(BaseModel):
@@ -393,8 +392,8 @@ class EntryDraftUpdatePayload(BaseModel):
 
     @field_validator("payload")
     @classmethod
-    def check_payload_size(cls, value: dict[str, Any]):
-        return _validate_draft_payload_size(value)
+    def check_payload_size(cls, v: dict[str, Any]):
+        return _validate_draft_payload_size(v)
 
 
 class PaymentAllocationPayload(BaseModel):
@@ -415,11 +414,11 @@ class UserPayload(BaseModel):
 
     @field_validator("username")
     @classmethod
-    def strip_username(cls, value: str):
-        value = value.strip()
-        if not value:
+    def strip_username(cls, v: str):
+        v = v.strip()
+        if not v:
             raise ValueError("用户名不能为空")
-        return value
+        return v
 
 
 class UserUpdatePayload(BaseModel):
@@ -441,20 +440,15 @@ class NavigationSettingsPayload(BaseModel):
 
     @field_validator("root_order", "hidden_roots")
     @classmethod
-    def validate_route_paths(cls, value: list[str]):
-        cleaned = [path.strip()[:120] for path in value if path.strip().startswith("/")]
-        return list(dict.fromkeys(cleaned))
+    def validate_route_paths(cls, v: list[str]):
+        return list(dict.fromkeys(p.strip()[:120] for p in v if p.strip().startswith("/")))
 
     @field_validator("child_order")
     @classmethod
-    def validate_child_order(cls, value: dict[str, list[str]]):
-        if len(value) > 30:
+    def validate_child_order(cls, v: dict[str, list[str]]):
+        if len(v) > 30:
             raise ValueError("导航分组过多")
-        return {
-            key.strip()[:120]: list(dict.fromkeys(path.strip()[:120] for path in paths))[:30]
-            for key, paths in value.items()
-            if key.strip().startswith("/")
-        }
+        return {k.strip()[:120]: list(dict.fromkeys(p.strip()[:120] for p in ps))[:30] for k, ps in v.items() if k.strip().startswith("/")}
 
 
 class StocktakeLinePayload(BaseModel):
@@ -468,13 +462,10 @@ class StocktakePayload(BaseModel):
 
     @field_validator("items")
     @classmethod
-    def unique_stocktake_items(cls, value: list[StocktakeLinePayload]):
-        ids = [line.item_id for line in value]
-        if len(ids) != len(set(ids)):
-            raise ValueError("盘点中不能重复选择同一物料")
-        return value
+    def unique_stocktake_items(cls, v: list[StocktakeLinePayload]):
+        _uniq([l.item_id for l in v], "盘点中不能重复选择同一物料")
+        return v
 
 
-# 旧接口和已有集成继续可用；新代码应使用 Stocktake* 命名。
 StockReconciliationLinePayload = StocktakeLinePayload
 StockReconciliationPayload = StocktakePayload
